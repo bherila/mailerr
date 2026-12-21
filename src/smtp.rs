@@ -424,7 +424,7 @@ impl<'s> Session<'s> {
                 let minimum = self.server.min_free_disk_mb;
                 let stored = self.server.settings.max_stored_mb;
                 let room = move |store: &Store| {
-                    Ok(store.free_disk_mb()? >= minimum && store.inbound_mb()? < stored)
+                    Ok(store.free_disk_mb()? >= minimum && store.inbound_mb() < stored)
                 };
                 if !self.server.store.run(room).await.unwrap_or(false) {
                     warn!("refusing mail for now: not enough storage");

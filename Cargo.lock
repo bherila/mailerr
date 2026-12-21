@@ -1238,6 +1238,8 @@ dependencies = [
  "hickory-resolver",
  "hmac",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "mail-auth",
  "mail-builder",
  "mail-parser",

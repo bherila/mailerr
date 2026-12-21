@@ -143,6 +143,9 @@ pub struct Limits {
     pub max_recipients: usize,
     /// New mail is refused below this much free disk space.
     pub min_free_disk_mb: u64,
+    /// What one app can have waiting, so that it cannot fill the queue for the others.
+    pub max_queued_per_app: u64,
+    pub max_queued_mb_per_app: u64,
 }
 
 impl Default for Limits {
@@ -151,6 +154,8 @@ impl Default for Limits {
             max_message_bytes: 10 * 1024 * 1024,
             max_recipients: 50,
             min_free_disk_mb: 1024,
+            max_queued_per_app: 10_000,
+            max_queued_mb_per_app: 1024,
         }
     }
 }

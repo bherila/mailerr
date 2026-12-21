@@ -5,13 +5,16 @@ use crate::{
     config::{Relay, RelayTls, read_secret},
     inbound::one_line,
     store::{Claim, Job, Outcome, Reply, Store},
-    wait_for_work,
+    trouble, wait_for_work,
 };
 use anyhow::Result;
 use mail_send::{Error, SmtpClient, SmtpClientBuilder, smtp::message::Parameters};
 use smtp_proto::Response;
 use std::{sync::Arc, time::Duration};
-use tokio::{sync::watch, time::timeout};
+use tokio::{
+    sync::watch,
+    time::{Instant, timeout, timeout_at},
+};
 use tracing::{error, info, warn};
 use ulid::Ulid;
 
@@ -82,19 +85,24 @@ pub async fn work(
 ) -> Result<()> {
     let mut changes = store.changes();
     let mut connection: Option<Client> = None;
+    let mut used = Instant::now();
     while !*stop.borrow() {
         changes.borrow_and_update();
         let domains = route.clone();
         let claim = store
             .run(move |store| store.claim_message(&domains.domains))
-            .await?;
+            .await;
         let job = match claim {
-            Claim::Work(job) => job,
-            Claim::Idle(due) => {
+            Ok(Claim::Work(job)) => job,
+            Err(err) => {
+                trouble("cannot read the queue", &err, &mut stop).await;
+                continue;
+            }
+            Ok(Claim::Idle(due)) => {
                 let idle = wait_for_work(&mut changes, &mut stop, due);
                 if connection.is_none() {
                     idle.await;
-                } else if timeout(KEEP_OPEN, idle).await.is_err() {
+                } else if timeout_at(used + KEEP_OPEN, idle).await.is_err() {
                     close(connection.take()).await;
                 }
                 continue;
@@ -102,6 +110,7 @@ pub async fn work(
         };
 
         let outcome = attempt(&route, &mut connection, &job, first_retry).await;
+        used = Instant::now();
         log(&route, &job, &outcome);
         // Keep trying: the relay may have the message, and forgetting that would send it again.
         let outcome = Arc::new(outcome);

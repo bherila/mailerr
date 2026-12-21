@@ -30,6 +30,7 @@ MemoryLow=128M
 # Protects other work on the machine if something goes wrong. Normal use is far below this.
 MemoryMax=2G
 TasksMax=1000
+LimitNOFILE=16384
 
 # Only for listening on port 25. Remove both lines if mailerr does not receive mail.
 AmbientCapabilities=CAP_NET_BIND_SERVICE

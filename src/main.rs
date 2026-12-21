@@ -21,7 +21,7 @@ use tokio::{
     sync::watch,
     task::JoinSet,
 };
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 /// How long running deliveries get to finish. The rest resume at the next start.
@@ -78,6 +78,8 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    // Everything written here, backups included, is for the owner only.
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
     let cli = Cli::parse();
     match cli.command {
         Some(Command::GenerateKey) => {
@@ -174,6 +176,11 @@ async fn run(config: Config) -> Result<()> {
             .bounce_domains()
             .map(|(domain, bounces)| (domain.to_owned(), bounces.to_owned()))
             .collect(),
+        max_queued: config.limits.max_queued_per_app,
+        max_queued_bytes: config
+            .limits
+            .max_queued_mb_per_app
+            .saturating_mul(1024 * 1024),
     };
     let store = Arc::new(Store::open(&config.data_dir, options)?);
     let mail_server = match smtp::Server::new(&config, store.clone())? {
@@ -239,34 +246,28 @@ async fn run(config: Config) -> Result<()> {
     }
 
     info!(address = %listener.local_addr()?, "listening");
-    let api = api::router(Arc::new(api::Api { config, store }));
-    tasks.spawn(async move {
-        let mut stopped = stopped;
-        axum::serve(listener, api)
-            .with_graceful_shutdown(async move {
-                let _ = stopped.wait_for(|stop| *stop).await;
-            })
-            .await?;
-        Ok(())
-    });
+    let api = Arc::new(api::Api { config, store });
+    tasks.spawn(api::serve(listener, api, stopped));
     systemd::notify("READY=1");
 
     let mut terminate = signal(SignalKind::terminate())?;
-    tokio::select! {
-        _ = terminate.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
-        // Every task runs until it is told to stop. Restarting is safer than limping on.
-        Some(result) = tasks.join_next() => {
-            result.context("a task crashed")??;
-            anyhow::bail!("a task stopped unexpectedly");
-        }
-    }
+    let ended = tokio::select! {
+        _ = terminate.recv() => None,
+        _ = tokio::signal::ctrl_c() => None,
+        // Every task runs until it is told to stop. Restarting is safer than limping on, but the
+        // others still get to finish: a delivery that is cut off is sent again.
+        Some(ended) = tasks.join_next() => Some(ended),
+    };
     info!("shutting down");
     systemd::notify("STOPPING=1");
     stop.send_replace(true);
     let finish = async { while tasks.join_next().await.is_some() {} };
     if tokio::time::timeout(SHUTDOWN_GRACE, finish).await.is_err() {
         warn!("some deliveries were still running; they resume at the next start");
+    }
+    if let Some(ended) = ended {
+        ended.context("a task crashed")??;
+        anyhow::bail!("a task stopped unexpectedly");
     }
     Ok(())
 }
@@ -278,18 +279,24 @@ async fn housekeeping(
 ) -> Result<()> {
     let mut rounds: u32 = 0;
     while !*stop.borrow() {
-        let expired = store.run(|store| store.expire()).await?;
-        if expired > 0 {
-            warn!(recipients = expired, "mail expired before it could be sent");
-        }
         // Every hour, and at the start.
-        if rounds.is_multiple_of(360) {
-            store
-                .run(move |store| store.prune(retention, keep_inbound))
-                .await?;
+        let prune = rounds.is_multiple_of(360);
+        let round = store.run(move |store| {
+            let expired = store.expire()?;
+            if prune {
+                store.prune(retention, keep_inbound)?;
+            }
+            store.clean_log()?;
+            Ok(expired)
+        });
+        match round.await {
+            Ok(0) => {}
+            Ok(expired) => warn!(recipients = expired, "mail expired before it could be sent"),
+            Err(err) => error!("cannot clean up the queue: {err:#}"),
         }
         rounds = rounds.wrapping_add(1);
-        // Reached only while the database and the runtime both work.
+        // Not reached if the database or the runtime hangs. Errors count as alive: a restart does
+        // not fix a full disk, and it would send again what the workers are trying to record.
         systemd::notify("WATCHDOG=1");
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(10)) => {}
@@ -297,6 +304,20 @@ async fn housekeeping(
         }
     }
     Ok(())
+}
+
+/// Returns once the server should stop.
+async fn told_to_stop(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stop| *stop).await;
+}
+
+/// Reports a problem with the queue, and waits a little before the next try.
+async fn trouble(what: &str, err: &anyhow::Error, stop: &mut watch::Receiver<bool>) {
+    error!("{what}: {err:#}");
+    tokio::select! {
+        _ = tokio::time::sleep(POLL) => {}
+        _ = stop.changed() => {}
+    }
 }
 
 /// Waits until there may be work: a change, the next retry, or a regular look.

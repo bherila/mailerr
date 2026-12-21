@@ -12,14 +12,20 @@ use sha2::Sha256;
 use std::{
     collections::{HashMap, HashSet},
     fs::{File, OpenOptions, TryLockError},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::watch;
 use ulid::Ulid;
 
 const DATABASE: &str = "mailerr.sqlite";
+/// Why a restored queue is paused. Unlike a pause by hand, this also holds webhooks.
+const RESTORED: &str = "restored";
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 /// Each entry brings the database from one version to the next.
 const MIGRATIONS: [&str; 2] = [
@@ -85,7 +91,19 @@ CREATE TABLE inbound (
 CREATE UNIQUE INDEX inbound_digest ON inbound (app, digest);
 CREATE INDEX inbound_received ON inbound (received_at, size);
 ALTER TABLE events ADD COLUMN inbound TEXT REFERENCES inbound (id) ON DELETE CASCADE;
+-- 0 for reports about sent mail, and 1 for received mail, which waits behind them.
+ALTER TABLE events ADD COLUMN lane INTEGER NOT NULL DEFAULT 0;
+DROP INDEX events_due;
+CREATE INDEX events_due ON events (app, lane, next_attempt_at) WHERE status = 'pending';
 CREATE INDEX events_inbound ON events (inbound) WHERE inbound IS NOT NULL;
+
+ALTER TABLE messages ADD COLUMN size INTEGER NOT NULL DEFAULT 0;
+UPDATE messages SET size = coalesce(length(raw), 0);
+CREATE INDEX messages_waiting ON messages (app, size) WHERE finished_at IS NULL;
+ALTER TABLE recipients ADD COLUMN app TEXT NOT NULL DEFAULT '';
+UPDATE recipients SET app = (SELECT app FROM messages WHERE id = recipients.message);
+DROP INDEX recipients_due;
+CREATE INDEX recipients_due ON recipients (app, next_attempt_at) WHERE status = 'queued';
 
 CREATE TABLE suppressions (
     app TEXT NOT NULL,
@@ -101,6 +119,9 @@ pub struct Store {
     connection: Mutex<Connection>,
     dir: PathBuf,
     options: Options,
+    turns: Mutex<Turns>,
+    /// The space that received mail takes. Kept here because it is needed for each one.
+    inbound_bytes: AtomicU64,
     /// Signs return addresses, so that nobody can make up a bounce.
     bounce_key: Vec<u8>,
     /// Signals that there may be new work.
@@ -109,13 +130,32 @@ pub struct Store {
     _lock: Option<File>,
 }
 
-/// What the queue needs to know from the configuration.
+/// When each app was last served, so that all get their turn.
 #[derive(Default)]
+struct Turns {
+    count: u64,
+    last: HashMap<String, u64>,
+}
+
+/// What the queue needs to know from the configuration.
 pub struct Options {
     /// Apps that receive events. Nothing is recorded for the others.
     pub webhook_apps: HashSet<String>,
     /// Where bounces go, by sending domain.
     pub bounce_domains: HashMap<String, String>,
+    pub max_queued: u64,
+    pub max_queued_bytes: u64,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            webhook_apps: HashSet::new(),
+            bounce_domains: HashMap::new(),
+            max_queued: u64::MAX,
+            max_queued_bytes: u64::MAX,
+        }
+    }
 }
 
 pub enum Submission {
@@ -124,6 +164,8 @@ pub enum Submission {
     Repeated(String),
     /// The same idempotency key was used before, for other mail.
     Conflict,
+    /// The app has too much mail waiting.
+    Full,
 }
 
 /// One message to one recipient, claimed for sending.
@@ -252,10 +294,13 @@ impl Store {
                 |row| row.get::<_, String>(0),
             )
             .context("cannot read the key for return addresses")?;
+        let inbound_bytes = AtomicU64::new(inbound_bytes(&connection)?);
         Ok(Store {
             connection: Mutex::new(connection),
             dir: dir.to_owned(),
             options,
+            turns: Mutex::default(),
+            inbound_bytes,
             bounce_key: bounce_key.into_bytes(),
             changes: watch::Sender::new(()),
             _lock: lock,
@@ -276,10 +321,11 @@ impl Store {
     }
 
     fn transaction<T>(&self, work: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
+        // After a panic too: it rolled its transaction back.
         let mut connection = self
             .connection
             .lock()
-            .map_err(|_| anyhow!("an earlier database operation panicked"))?;
+            .unwrap_or_else(PoisonError::into_inner);
         // Immediate, so that commands run next to the server wait instead of failing half way.
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let result = work(&tx)?;
@@ -317,12 +363,24 @@ impl Store {
                 }
             }
 
+            let (queued, bytes): (i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM recipients WHERE app = ?1 AND status = 'queued'),
+                     (SELECT coalesce(sum(size), 0) FROM messages WHERE app = ?1 AND finished_at IS NULL)",
+                [app],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if queued as u64 + draft.recipients.len() as u64 > self.options.max_queued
+                || bytes as u64 + draft.raw.len() as u64 > self.options.max_queued_bytes
+            {
+                return Ok(Submission::Full);
+            }
+
             let id = new_id("msg");
             let now = now();
             tx.execute(
                 "INSERT INTO messages (id, app, idempotency_key, fingerprint, sender, sender_domain,
-                     message_id, metadata, raw, created_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                     message_id, metadata, raw, size, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, length(?9), ?10, ?11)",
                 params![
                     id,
                     app,
@@ -339,9 +397,9 @@ impl Store {
             )?;
             for address in &draft.recipients {
                 tx.execute(
-                    "INSERT INTO recipients (message, address, status, next_attempt_at, updated_at)
-                     VALUES (?1, ?2, 'queued', ?3, ?3)",
-                    params![id, address, now],
+                    "INSERT INTO recipients (message, app, address, status, next_attempt_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'queued', ?4, ?4)",
+                    params![id, app, address, now],
                 )?;
             }
             // Only once all are queued: ending the last one deletes the content.
@@ -425,33 +483,29 @@ impl Store {
                 return Ok(Claim::Idle(None));
             }
             let now = now();
-            let next = tx
-                .query_row(
-                    "SELECT r.id, r.next_attempt_at, m.id, m.sender, r.address, r.attempts + 1
-                     FROM recipients r JOIN messages m ON m.id = r.message
-                     WHERE r.status = 'queued' AND m.expires_at > ?1
-                         AND m.sender_domain IN (SELECT value FROM json_each(?2))
-                     ORDER BY r.next_attempt_at, r.id LIMIT 1",
-                    params![now, domains],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(1)?,
-                            Job {
-                                recipient: row.get(0)?,
-                                message: row.get(2)?,
-                                sender: row.get(3)?,
-                                address: row.get(4)?,
-                                raw: Vec::new(),
-                                attempts: row.get(5)?,
-                            },
-                        ))
-                    },
-                )
-                .optional()?;
-            let mut job = match next {
-                None => return Ok(Claim::Idle(None)),
-                Some((due, _)) if due > now => return Ok(Claim::Idle(Some(wait(due - now)))),
-                Some((_, job)) => job,
+            // The app that was served longest ago comes first.
+            let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut apps = apps_with_mail(tx)?;
+            apps.sort_by_key(|app| turns.last.get(app).copied().unwrap_or_default());
+            let mut earliest: Option<i64> = None;
+            let mut found = None;
+            for app in apps {
+                match next_job(tx, &app, &domains, now)? {
+                    None => {}
+                    Some((due, _)) if due > now => {
+                        earliest = Some(earliest.map_or(due, |other| other.min(due)));
+                    }
+                    Some((_, job)) => {
+                        turns.count += 1;
+                        let count = turns.count;
+                        turns.last.insert(app, count);
+                        found = Some(job);
+                        break;
+                    }
+                }
+            }
+            let Some(mut job) = found else {
+                return Ok(Claim::Idle(earliest.map(|due| wait(due - now))));
             };
             job.raw = tx.query_row(
                 "SELECT raw FROM messages WHERE id = ?1",
@@ -628,7 +682,8 @@ impl Store {
                     |row| row.get(0),
                 )
                 .optional()?;
-            if matches!(status.as_deref(), None | Some("bounced" | "failed")) {
+            // Mail that is not out, or whose fate is known, cannot bounce.
+            if !matches!(status.as_deref(), Some("sending" | "relayed")) {
                 return Ok(());
             }
             if bounce.kind == BounceKind::Hard {
@@ -658,20 +713,25 @@ impl Store {
                 let id = new_id("in");
                 let mut details = mail.details.clone();
                 details["id"] = json!(id);
+                let details = details.to_string();
+                // With something for the rows themselves, so that tiny messages count as well.
+                let size = mail.raw.len() + details.len() + 1024;
                 let added = tx.execute(
                     "INSERT OR IGNORE INTO inbound (id, app, digest, raw, size, details, received_at)
-                     VALUES (?1, ?2, ?3, ?4, length(?4), ?5, ?6)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![
                         id,
                         mail.app,
                         mail.digest,
                         mail.raw,
-                        details.to_string(),
+                        size as i64,
+                        details,
                         now()
                     ],
                 )?;
                 if added > 0 {
-                    self.queue_event(tx, &mail.app, "received", details, Some(&id))?;
+                    self.inbound_bytes.fetch_add(size as u64, Ordering::Relaxed);
+                    self.queue_event(tx, &mail.app, "received", None, Some(&id))?;
                 }
             }
             Ok(())
@@ -681,14 +741,8 @@ impl Store {
     }
 
     /// How much space received mail takes.
-    pub fn inbound_mb(&self) -> Result<u64> {
-        self.transaction(|tx| {
-            let bytes: i64 =
-                tx.query_row("SELECT coalesce(sum(size), 0) FROM inbound", [], |row| {
-                    row.get(0)
-                })?;
-            Ok(bytes as u64 / (1024 * 1024))
-        })
+    pub fn inbound_mb(&self) -> u64 {
+        self.inbound_bytes.load(Ordering::Relaxed) / (1024 * 1024)
     }
 
     /// Received mail as JSON.
@@ -782,15 +836,16 @@ impl Store {
         if let Some((name, value)) = extra {
             data[name] = value;
         }
-        self.queue_event(tx, &app, kind, data, None)
+        self.queue_event(tx, &app, kind, Some(data), None)
     }
 
+    /// Without data, it is added from the received mail when the event is sent.
     fn queue_event(
         &self,
         tx: &Transaction,
         app: &str,
         kind: &str,
-        data: Value,
+        data: Option<Value>,
         inbound: Option<&str>,
     ) -> Result<()> {
         if !self.options.webhook_apps.contains(app) {
@@ -798,15 +853,17 @@ impl Store {
         }
         let id = new_id("evt");
         let now = now();
-        let body = json!({
+        let mut body = json!({
             "id": id,
             "type": format!("message.{kind}"),
             "occurred_at": timestamp(now),
-            "data": data,
         });
+        if let Some(data) = data {
+            body["data"] = data;
+        }
         tx.execute(
-            "INSERT INTO events (id, app, body, status, next_attempt_at, created_at, inbound)
-             VALUES (?1, ?2, ?3, 'pending', ?4, ?4, ?5)",
+            "INSERT INTO events (id, app, body, status, next_attempt_at, created_at, inbound, lane)
+             VALUES (?1, ?2, ?3, 'pending', ?4, ?4, ?5, ?5 IS NOT NULL)",
             params![id, app, body.to_string(), now, inbound],
         )?;
         Ok(())
@@ -814,36 +871,53 @@ impl Store {
 
     pub fn claim_event(&self, app: &str) -> Result<Claim<Event>> {
         self.transaction(|tx| {
+            // They may report on mail that was finished after the backup was made.
+            if pause_reason(tx)?.as_deref() == Some(RESTORED) {
+                return Ok(Claim::Idle(None));
+            }
             let now = now();
-            let next = tx
-                .query_row(
-                    "SELECT next_attempt_at, id, body, attempts + 1, created_at FROM events
-                     WHERE app = ?1 AND status = 'pending' ORDER BY next_attempt_at, id LIMIT 1",
-                    [app],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            Event {
-                                id: row.get(1)?,
-                                body: row.get(2)?,
-                                attempts: row.get(3)?,
-                                created_at: row.get(4)?,
-                            },
-                        ))
-                    },
-                )
-                .optional()?;
-            match next {
-                None => Ok(Claim::Idle(None)),
-                Some((due, _)) if due > now => Ok(Claim::Idle(Some(wait(due - now)))),
-                Some((_, event)) => {
-                    tx.execute(
-                        "UPDATE events SET status = 'sending', attempts = ?2 WHERE id = ?1",
-                        params![event.id, event.attempts],
-                    )?;
-                    Ok(Claim::Work(event))
+            let mut earliest: Option<i64> = None;
+            for lane in 0..=1 {
+                let next = tx
+                    .query_row(
+                        "SELECT e.next_attempt_at, e.id, e.body, e.attempts + 1, e.created_at, i.details
+                         FROM events e LEFT JOIN inbound i ON i.id = e.inbound
+                         WHERE e.app = ?1 AND e.lane = ?2 AND e.status = 'pending'
+                         ORDER BY e.next_attempt_at, e.id LIMIT 1",
+                        params![app, lane],
+                        |row| {
+                            let body: String = row.get(2)?;
+                            let details: Option<String> = row.get(5)?;
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                Event {
+                                    id: row.get(1)?,
+                                    body: match details {
+                                        None => body,
+                                        Some(details) => with_data(&body, &details),
+                                    },
+                                    attempts: row.get(3)?,
+                                    created_at: row.get(4)?,
+                                },
+                            ))
+                        },
+                    )
+                    .optional()?;
+                match next {
+                    None => {}
+                    Some((due, _)) if due > now => {
+                        earliest = Some(earliest.map_or(due, |other| other.min(due)));
+                    }
+                    Some((_, event)) => {
+                        tx.execute(
+                            "UPDATE events SET status = 'sending', attempts = ?2 WHERE id = ?1",
+                            params![event.id, event.attempts],
+                        )?;
+                        return Ok(Claim::Work(event));
+                    }
                 }
             }
+            Ok(Claim::Idle(earliest.map(|due| wait(due - now))))
         })
     }
 
@@ -861,6 +935,10 @@ impl Store {
     /// Gives up on mail that has waited too long. Returns how many recipients that affected.
     pub fn expire(&self) -> Result<usize> {
         let expired = self.transaction(|tx| {
+            // A restored queue can list mail that was sent long ago.
+            if paused(tx)? {
+                return Ok(0);
+            }
             let recipients = tx
                 .prepare(
                     "SELECT r.id FROM recipients r JOIN messages m ON m.id = r.message
@@ -891,13 +969,33 @@ impl Store {
                 "DELETE FROM inbound WHERE received_at < ?1",
                 [inbound_limit],
             )?;
+            self.inbound_bytes
+                .store(inbound_bytes(tx)?, Ordering::Relaxed);
             Ok(())
         })
     }
 
+    /// Empties the write-ahead log, which still holds content that has been deleted.
+    pub fn clean_log(&self) -> Result<()> {
+        let log = self.dir.join(format!("{DATABASE}-wal"));
+        if std::fs::metadata(log).is_ok_and(|log| log.len() > 0) {
+            let connection = self
+                .connection
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // If a command is reading right now, the next round does it.
+            connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
+        Ok(())
+    }
+
+    pub fn paused(&self) -> Result<bool> {
+        self.transaction(|tx| Ok(paused(tx)?))
+    }
+
     pub fn set_paused(&self, paused: bool) -> Result<()> {
         self.transaction(|tx| {
-            set_paused(tx, paused)?;
+            set_paused(tx, paused.then_some("yes"))?;
             Ok(())
         })
     }
@@ -984,11 +1082,16 @@ impl Store {
 
     /// Writes a consistent copy of the queue, also while the server runs.
     pub fn backup(&self, target: &Path) -> Result<()> {
-        ensure!(!target.exists(), "{} already exists", target.display());
+        // Also if it is a link that leads nowhere.
+        ensure!(
+            target.symlink_metadata().is_err(),
+            "{} already exists",
+            target.display()
+        );
         let target = target.to_str().context("the path is not valid text")?;
         self.connection
             .lock()
-            .map_err(|_| anyhow!("an earlier database operation panicked"))?
+            .unwrap_or_else(PoisonError::into_inner)
             .execute("VACUUM INTO ?1", [target])?;
         Ok(())
     }
@@ -1012,14 +1115,26 @@ pub fn restore(dir: &Path, backup: &Path) -> Result<()> {
         );
     }
     let partial = dir.join("restore.partial");
-    std::fs::copy(backup, &partial).with_context(|| format!("cannot copy {}", backup.display()))?;
+    // Left by a restore that failed.
+    if partial.exists() {
+        std::fs::remove_file(&partial)?;
+    }
+    let mut source =
+        File::open(backup).with_context(|| format!("cannot read {}", backup.display()))?;
+    let mut copy = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&partial)?;
+    std::io::copy(&mut source, &mut copy).context("cannot copy the backup")?;
+    drop(copy);
     let connection = connect(&partial, false)?;
     let check: String = connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
     ensure!(check == "ok", "the backup is damaged: {check}");
     connection
         .execute_batch("PRAGMA journal_mode = DELETE")
         .context("cannot prepare the backup")?;
-    set_paused(&connection, true).context("this is not a mailerr backup")?;
+    set_paused(&connection, Some(RESTORED)).context("this is not a mailerr backup")?;
     connection.close().map_err(|(_, err)| err)?;
     File::open(&partial)?.sync_all()?;
     std::fs::rename(&partial, &database)?;
@@ -1082,22 +1197,87 @@ fn migrate(connection: &mut Connection) -> Result<()> {
 }
 
 fn paused(connection: &Connection) -> rusqlite::Result<bool> {
-    connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM settings WHERE name = 'paused')",
-        [],
-        |row| row.get(0),
-    )
+    Ok(pause_reason(connection)?.is_some())
 }
 
-fn set_paused(connection: &Connection, paused: bool) -> rusqlite::Result<usize> {
-    connection.execute(
-        if paused {
-            "INSERT OR REPLACE INTO settings VALUES ('paused', 'yes')"
-        } else {
-            "DELETE FROM settings WHERE name = 'paused'"
-        },
-        [],
-    )
+fn pause_reason(connection: &Connection) -> rusqlite::Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT value FROM settings WHERE name = 'paused'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+}
+
+fn set_paused(connection: &Connection, reason: Option<&str>) -> rusqlite::Result<usize> {
+    match reason {
+        Some(reason) => connection.execute(
+            "INSERT OR REPLACE INTO settings VALUES ('paused', ?1)",
+            [reason],
+        ),
+        None => connection.execute("DELETE FROM settings WHERE name = 'paused'", []),
+    }
+}
+
+/// Goes from one app to the next in the index, however much mail each has.
+fn apps_with_mail(connection: &Connection) -> rusqlite::Result<Vec<String>> {
+    connection
+        .prepare_cached(
+            "WITH RECURSIVE apps (app) AS (
+                 SELECT min(app) FROM recipients WHERE status = 'queued'
+                 UNION ALL
+                 SELECT (SELECT min(app) FROM recipients WHERE status = 'queued' AND app > apps.app)
+                 FROM apps WHERE app IS NOT NULL
+             ) SELECT app FROM apps WHERE app IS NOT NULL",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect()
+}
+
+/// An app's next recipient whose sender is in one of the domains (a JSON list), and when it is due.
+fn next_job(
+    connection: &Connection,
+    app: &str,
+    domains: &str,
+    now: i64,
+) -> rusqlite::Result<Option<(i64, Job)>> {
+    connection
+        .prepare_cached(
+            "SELECT r.id, r.next_attempt_at, m.id, m.sender, r.address, r.attempts + 1
+             FROM recipients r JOIN messages m ON m.id = r.message
+             WHERE r.app = ?1 AND r.status = 'queued' AND m.expires_at > ?2
+                 AND m.sender_domain IN (SELECT value FROM json_each(?3))
+             ORDER BY r.next_attempt_at, r.id LIMIT 1",
+        )?
+        .query_row(params![app, now, domains], |row| {
+            Ok((
+                row.get(1)?,
+                Job {
+                    recipient: row.get(0)?,
+                    message: row.get(2)?,
+                    sender: row.get(3)?,
+                    address: row.get(4)?,
+                    raw: Vec::new(),
+                    attempts: row.get(5)?,
+                },
+            ))
+        })
+        .optional()
+}
+
+fn inbound_bytes(connection: &Connection) -> rusqlite::Result<u64> {
+    let bytes: i64 =
+        connection.query_row("SELECT coalesce(sum(size), 0) FROM inbound", [], |row| {
+            row.get(0)
+        })?;
+    Ok(bytes as u64)
+}
+
+/// Adds the data, which is JSON already, to an event without any.
+fn with_data(event: &str, data: &str) -> String {
+    let event = event.strip_suffix('}').unwrap_or(event);
+    format!("{event},\"data\":{data}}}")
 }
 
 fn response(
@@ -1160,6 +1340,7 @@ mod tests {
                     "example.test".to_owned(),
                     "bounces.example.test".to_owned(),
                 )]),
+                ..Options::default()
             };
             Store::open(&self.0, options).unwrap()
         }
@@ -1621,6 +1802,180 @@ mod tests {
         .unwrap();
         drop(old);
         assert_eq!(claim(&dir.open()).unwrap().raw, b"a");
+    }
+
+    #[test]
+    fn apps_take_turns() {
+        let dir = Dir::new();
+        let store = dir.open();
+        for _ in 0..3 {
+            store
+                .submit("shop", None, &draft(&["many@example.test"]), DAY)
+                .unwrap();
+        }
+        store
+            .submit("other", None, &draft(&["one@example.test"]), DAY)
+            .unwrap();
+        let order: Vec<String> = std::iter::from_fn(|| claim(&store))
+            .map(|job| job.address)
+            .collect();
+        assert_eq!(order.len(), 4);
+        let place = order.iter().position(|to| to == "one@example.test");
+        assert!(place.unwrap() <= 1, "{order:?}");
+    }
+
+    #[test]
+    fn one_app_cannot_fill_the_queue() {
+        let dir = Dir::new();
+        let submit = |store: &Store, app, key| {
+            let draft = draft(&["b@example.test", "c@example.test"]);
+            store.submit(app, key, &draft, DAY).unwrap()
+        };
+        let options = |max_queued, max_queued_bytes| Options {
+            max_queued,
+            max_queued_bytes,
+            ..Options::default()
+        };
+        let size = draft(&[]).raw.len() as u64;
+        for limits in [options(3, u64::MAX), options(u64::MAX, size * 2 - 1)] {
+            let store = Store::open(&dir.0, limits).unwrap();
+            assert!(matches!(
+                submit(&store, "shop", Some("k")),
+                Submission::Accepted(_)
+            ));
+            assert!(matches!(submit(&store, "shop", None), Submission::Full));
+            assert!(matches!(
+                submit(&store, "shop", Some("k")),
+                Submission::Repeated(_)
+            ));
+            assert!(matches!(
+                submit(&store, "other", None),
+                Submission::Accepted(_)
+            ));
+            while let Some(job) = claim(&store) {
+                store
+                    .finish_message(job.recipient, &Outcome::Relayed(reply(250)))
+                    .unwrap();
+            }
+            assert!(matches!(
+                submit(&store, "shop", None),
+                Submission::Accepted(_)
+            ));
+            store
+                .transaction(|tx| Ok(tx.execute("DELETE FROM messages", [])?))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn reports_come_before_received_mail() {
+        let dir = Dir::new();
+        let store = dir.open();
+        for number in 0..3 {
+            let mail = Inbound {
+                app: "shop".into(),
+                digest: number.to_string(),
+                raw: Vec::new(),
+                details: json!({}),
+            };
+            store.receive(&[mail]).unwrap();
+        }
+        relayed(&store, "b@example.test");
+        assert_eq!(events(&store)[0], "message.relayed");
+    }
+
+    #[test]
+    fn a_pause_holds_everything_that_a_backup_may_have_wrong() {
+        let dir = Dir::new();
+        let store = dir.open();
+        relayed(&store, "a@example.test");
+        store
+            .submit("shop", None, &draft(&["b@example.test"]), Duration::ZERO)
+            .unwrap();
+        store.set_paused(true).unwrap();
+        assert_eq!(store.expire().unwrap(), 0);
+        let mut backup = dir.0.join("backup");
+        store.backup(&backup).unwrap();
+        assert_eq!(
+            events(&store),
+            ["message.relayed"],
+            "a pause by hand holds only mail"
+        );
+
+        let other = Dir::new();
+        restore(&other.0, &backup).unwrap();
+        let store = other.open();
+        assert_eq!(store.expire().unwrap(), 0);
+        assert!(events(&store).is_empty());
+        store.set_paused(false).unwrap();
+        assert_eq!(store.expire().unwrap(), 1);
+        assert_eq!(events(&store), ["message.relayed", "message.expired"]);
+
+        backup.set_file_name("link");
+        std::os::unix::fs::symlink(dir.0.join("nowhere"), &backup).unwrap();
+        assert!(store.backup(&backup).is_err());
+    }
+
+    #[test]
+    fn deleted_content_leaves_the_log() {
+        let dir = Dir::new();
+        let store = dir.open();
+        let mut draft = draft(&["b@example.test"]);
+        draft.raw = b"a very private sentence".to_vec();
+        store.submit("shop", None, &draft, DAY).unwrap();
+        let job = claim(&store).unwrap();
+        let on_disk = || {
+            ["", "-wal"].iter().any(|suffix| {
+                let content = std::fs::read(dir.0.join(format!("{DATABASE}{suffix}"))).unwrap();
+                content
+                    .windows(draft.raw.len())
+                    .any(|part| part == draft.raw)
+            })
+        };
+        assert!(on_disk());
+        store
+            .finish_message(job.recipient, &Outcome::Relayed(reply(250)))
+            .unwrap();
+        store.clean_log().unwrap();
+        assert!(!on_disk());
+    }
+
+    #[test]
+    fn received_mail_counts_with_all_it_takes() {
+        let dir = Dir::new();
+        let store = dir.open();
+        let mail = |digest: &str| Inbound {
+            app: "shop".into(),
+            digest: digest.into(),
+            raw: vec![b'a'; 700_000],
+            details: json!({ "text": "a".repeat(700_000) }),
+        };
+        store.receive(&[mail("1"), mail("1"), mail("2")]).unwrap();
+        assert_eq!(store.inbound_mb(), 2);
+        drop(store);
+        let store = dir.open();
+        assert_eq!(store.inbound_mb(), 2);
+        std::thread::sleep(Duration::from_millis(5));
+        store.prune(DAY, Duration::ZERO).unwrap();
+        assert_eq!(store.inbound_mb(), 0);
+    }
+
+    #[test]
+    fn bounces_cannot_stop_mail_that_is_waiting() {
+        let dir = Dir::new();
+        let store = dir.open();
+        store
+            .submit("shop", None, &draft(&["b@example.test"]), DAY)
+            .unwrap();
+        let job = claim(&store).unwrap();
+        store
+            .finish_message(job.recipient, &Outcome::Retry(reply(451), Duration::ZERO))
+            .unwrap();
+        store
+            .bounced(job.recipient, &bounce(BounceKind::Hard, "5.1.1"))
+            .unwrap();
+        assert!(claim(&store).is_some());
+        assert!(store.suppressions(None).unwrap().is_empty());
     }
 
     #[test]

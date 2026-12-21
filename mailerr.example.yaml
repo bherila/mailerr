@@ -68,6 +68,9 @@ limits:
   max_message_bytes: 10485760
   max_recipients: 50
   min_free_disk_mb: 1024
+  # Recipients and content that one app can have waiting. More is refused for now.
+  max_queued_per_app: 10000
+  max_queued_mb_per_app: 1024
 
 queue:
   # Each later delay doubles, up to four hours.
