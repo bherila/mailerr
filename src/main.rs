@@ -1,0 +1,298 @@
+mod api;
+mod config;
+mod deliver;
+mod message;
+mod store;
+mod systemd;
+mod webhook;
+
+use anyhow::{Context, Result, ensure};
+use base64::prelude::*;
+use clap::{Parser, Subcommand};
+use config::Config;
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use store::Store;
+use tokio::{
+    net::TcpListener,
+    signal::unix::{SignalKind, signal},
+    sync::watch,
+    task::JoinSet,
+};
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
+/// How long running deliveries get to finish. The rest resume at the next start.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
+/// Commands change the queue from another process, which this one only notices by looking.
+const POLL: Duration = Duration::from_secs(5);
+const WEBHOOK_WORKERS: usize = 2;
+
+/// Small self-hosted mail service with an HTTP API, a durable queue and signed webhooks.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    /// Configuration file
+    #[arg(short, long, default_value = "mailerr.yaml", global = true)]
+    config: PathBuf,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the server (the default)
+    Run,
+    /// Check the configuration and secrets, then exit
+    Check,
+    /// Print a new API key for an app, and the hash that goes in the configuration
+    GenerateKey,
+    /// Print a new secret for signing an app's webhooks
+    GenerateWebhookSecret,
+    /// Show whether sending is paused, and how much is in the queue
+    Status,
+    /// List mail that has not been sent yet
+    Queue,
+    /// Stop sending. New mail is still accepted, and waits
+    Pause,
+    /// Send again after a pause
+    Resume,
+    /// Cancel the unsent part of a message
+    Cancel { message: String },
+    /// Send a webhook event again, or every event that was given up on
+    ReplayEvents { event: Option<String> },
+    /// Write a copy of the queue to a new file, also while the server runs
+    Backup { file: PathBuf },
+    /// Put a backup in place of a lost queue. Sending starts paused
+    Restore { file: PathBuf },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Some(Command::GenerateKey) => {
+            let key = format!("mk_{}", BASE64_URL_SAFE_NO_PAD.encode(random()?));
+            println!("API key, for the app:           {key}");
+            println!("api_key_sha256, for the config: {}", api::key_hash(&key));
+            return Ok(());
+        }
+        Some(Command::GenerateWebhookSecret) => {
+            println!("whsec_{}", BASE64_STANDARD.encode(random()?));
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
+    let config = Config::load(&cli.config)?;
+    let open = || Store::open_existing(&config.data_dir);
+    match cli.command.unwrap_or(Command::Run) {
+        Command::Run => {
+            // Two threads are plenty for a server that mostly waits, and keep memory use low.
+            return tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?
+                .block_on(run(config));
+        }
+        Command::Check => {
+            routes(&config)?;
+            endpoints(&config)?;
+            ensure!(
+                config.data_dir.is_dir(),
+                "{} is not a directory",
+                config.data_dir.display()
+            );
+            println!("Configuration and secrets are OK.");
+        }
+        Command::Status => println!("{:#}", open()?.status()?),
+        Command::Queue => {
+            for line in open()?.queued()? {
+                println!("{line}");
+            }
+        }
+        Command::Pause => {
+            open()?.set_paused(true)?;
+            println!("Sending is paused.");
+        }
+        Command::Resume => {
+            open()?.set_paused(false)?;
+            println!("Sending has resumed.");
+        }
+        Command::Cancel { message } => {
+            println!("Cancelled for {} recipients.", open()?.cancel(&message)?);
+        }
+        Command::ReplayEvents { event } => {
+            let count = open()?.replay_events(event.as_deref())?;
+            println!("Sending {count} events again.");
+        }
+        Command::Backup { file } => open()?.backup(&file)?,
+        Command::Restore { file } => {
+            store::restore(&config.data_dir, &file)?;
+            println!(
+                "Restored, with sending paused. Review `mailerr queue`: it may list mail that"
+            );
+            println!("was sent after the backup. Cancel that, then run `mailerr resume`.");
+        }
+        Command::GenerateKey | Command::GenerateWebhookSecret => unreachable!("handled above"),
+    }
+    Ok(())
+}
+
+async fn run(config: Config) -> Result<()> {
+    let routes = routes(&config)?;
+    let endpoints = endpoints(&config)?;
+    let webhook_apps = endpoints.iter().map(|e| e.app.clone()).collect();
+    let store = Arc::new(Store::open(&config.data_dir, webhook_apps)?);
+    let listener = TcpListener::bind(config.listen)
+        .await
+        .with_context(|| format!("cannot listen on {}", config.listen))?;
+    if !config.listen.ip().is_loopback() {
+        warn!("the API is reachable from other machines without TLS; keys can be intercepted");
+    }
+
+    let (stop, stopped) = watch::channel(false);
+    let mut tasks: JoinSet<Result<()>> = JoinSet::new();
+    let first_retry = Duration::from_secs(config.queue.first_retry_seconds);
+    for (route, connections) in routes {
+        let route = Arc::new(route);
+        for _ in 0..connections {
+            let stopped = stopped.clone();
+            tasks.spawn(deliver::work(
+                store.clone(),
+                route.clone(),
+                first_retry,
+                stopped,
+            ));
+        }
+    }
+    let client = webhook::client()?;
+    for endpoint in endpoints {
+        let endpoint = Arc::new(endpoint);
+        for _ in 0..WEBHOOK_WORKERS {
+            let (client, stopped) = (client.clone(), stopped.clone());
+            tasks.spawn(webhook::work(
+                store.clone(),
+                endpoint.clone(),
+                client,
+                stopped,
+            ));
+        }
+    }
+    let retention = Duration::from_secs(config.queue.retention_days * 24 * 60 * 60);
+    tasks.spawn(housekeeping(store.clone(), retention, stopped.clone()));
+
+    info!(address = %listener.local_addr()?, "listening");
+    let api = api::router(Arc::new(api::Api { config, store }));
+    tasks.spawn(async move {
+        let mut stopped = stopped;
+        axum::serve(listener, api)
+            .with_graceful_shutdown(async move {
+                let _ = stopped.wait_for(|stop| *stop).await;
+            })
+            .await?;
+        Ok(())
+    });
+    systemd::notify("READY=1");
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        _ = terminate.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+        // Every task runs until it is told to stop. Restarting is safer than limping on.
+        Some(result) = tasks.join_next() => {
+            result.context("a task crashed")??;
+            anyhow::bail!("a task stopped unexpectedly");
+        }
+    }
+    info!("shutting down");
+    systemd::notify("STOPPING=1");
+    stop.send_replace(true);
+    let finish = async { while tasks.join_next().await.is_some() {} };
+    if tokio::time::timeout(SHUTDOWN_GRACE, finish).await.is_err() {
+        warn!("some deliveries were still running; they resume at the next start");
+    }
+    Ok(())
+}
+
+async fn housekeeping(
+    store: Arc<Store>,
+    retention: Duration,
+    mut stop: watch::Receiver<bool>,
+) -> Result<()> {
+    let mut rounds: u32 = 0;
+    while !*stop.borrow() {
+        let expired = store.run(|store| store.expire()).await?;
+        if expired > 0 {
+            warn!(recipients = expired, "mail expired before it could be sent");
+        }
+        // Every hour, and at the start.
+        if rounds.is_multiple_of(360) {
+            store.run(move |store| store.prune(retention)).await?;
+        }
+        rounds = rounds.wrapping_add(1);
+        // Reached only while the database and the runtime both work.
+        systemd::notify("WATCHDOG=1");
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+            _ = stop.changed() => {}
+        }
+    }
+    Ok(())
+}
+
+/// Waits until there may be work: a change, the next retry, or a regular look.
+async fn wait_for_work(
+    changes: &mut watch::Receiver<()>,
+    stop: &mut watch::Receiver<bool>,
+    due: Option<Duration>,
+) {
+    tokio::select! {
+        _ = changes.changed() => {}
+        _ = stop.changed() => {}
+        _ = tokio::time::sleep(due.unwrap_or(POLL).min(POLL)) => {}
+    }
+}
+
+/// The relays that some domain uses, with their number of connections.
+fn routes(config: &Config) -> Result<Vec<(deliver::Route, usize)>> {
+    let mut routes = Vec::new();
+    for (name, relay) in &config.relays {
+        let domains: Vec<String> = config
+            .domains
+            .iter()
+            .filter(|(_, domain)| domain.relay == *name)
+            .map(|(domain, _)| domain.clone())
+            .collect();
+        let route = deliver::Route::new(name, relay, &config.hostname, domains.clone())
+            .with_context(|| format!("relay '{name}'"))?;
+        if !domains.is_empty() {
+            routes.push((route, relay.max_connections));
+        }
+    }
+    Ok(routes)
+}
+
+fn endpoints(config: &Config) -> Result<Vec<webhook::Endpoint>> {
+    let mut endpoints = Vec::new();
+    for (name, app) in &config.apps {
+        if let Some(webhook) = &app.webhook {
+            endpoints.push(webhook::Endpoint {
+                app: name.clone(),
+                url: webhook.url.clone(),
+                secret: config::read_webhook_secret(&webhook.secret_file)
+                    .with_context(|| format!("app '{name}'"))?,
+            });
+        }
+    }
+    Ok(endpoints)
+}
+
+fn random() -> Result<[u8; 32]> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|err| anyhow::anyhow!("no random numbers: {err}"))?;
+    Ok(bytes)
+}

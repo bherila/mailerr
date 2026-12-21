@@ -1,0 +1,47 @@
+# Builds the static release binaries and runs the end-to-end tests against each of them.
+name: Build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  binary:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    name: ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends musl-tools
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked --release --target "$TARGET"
+
+      - name: End-to-end tests
+        run: python3 tests/e2e.py --binary "target/$TARGET/release/mailerr"
+
+      - name: Package
+        run: |
+          name="mailerr-$TARGET"
+          mkdir "$name"
+          cp "target/$TARGET/release/mailerr" mailerr.example.yaml deploy/mailerr.service LICENSE README.md "$name"
+          tar -czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mailerr-${{ matrix.arch }}
+          path: mailerr-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7

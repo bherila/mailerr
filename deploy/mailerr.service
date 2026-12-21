@@ -1,0 +1,43 @@
+[Unit]
+Description=Mail service with an HTTP API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=mailerr
+Group=mailerr
+ExecStartPre=/usr/local/bin/mailerr --config /etc/mailerr/mailerr.yaml check
+ExecStart=/usr/local/bin/mailerr --config /etc/mailerr/mailerr.yaml
+# Checking a large queue after a crash can take a while.
+TimeoutStartSec=5min
+Restart=always
+RestartSec=5
+# Restarts a server that hangs. It reports every ten seconds.
+WatchdogSec=60
+# Longer than the 20 seconds that running deliveries get to finish.
+TimeoutStopSec=30
+
+# Creates /var/lib/mailerr, owned by the service user.
+StateDirectory=mailerr
+StateDirectoryMode=0700
+UMask=0077
+
+# Keeps the service responsive when other work on the machine is heavy.
+CPUWeight=500
+MemoryLow=128M
+
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
