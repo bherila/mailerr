@@ -4,7 +4,9 @@ use crate::config::is_domain;
 use base64::prelude::*;
 use mail_builder::{
     MessageBuilder,
-    headers::{address::Address as BuilderAddress, message_id::MessageId, raw::Raw, text::Text},
+    headers::{
+        Header, address::Address as BuilderAddress, message_id::MessageId, raw::Raw, text::Text,
+    },
     mime::MimePart,
 };
 use mail_parser::MessageParser;
@@ -26,6 +28,18 @@ const RESERVED_HEADERS: [&str; 14] = [
     "subject",
     "date",
     "mime-version",
+    "return-path",
+    "received",
+    "dkim-signature",
+    "authentication-results",
+    "delivered-to",
+];
+
+/// Removed from a complete message. Bcc would show hidden recipients to everyone, Sender would
+/// name an address that was not checked, and the others are for mail servers to add.
+const DROPPED_HEADERS: [&str; 7] = [
+    "bcc",
+    "sender",
     "return-path",
     "received",
     "dkim-signature",
@@ -250,7 +264,7 @@ fn build(request: Request, from: &Mailbox) -> Result<(Vec<u8>, String), Invalid>
     ));
 
     if let Some(text) = request.text {
-        message = message.text_body(text);
+        message = message.text_body(body_text("text", text)?);
     }
     // Images shown inside the HTML travel in the same part as the HTML, the rest beside it.
     let mut inline = Vec::new();
@@ -293,6 +307,7 @@ fn build(request: Request, from: &Mailbox) -> Result<(Vec<u8>, String), Invalid>
         "an attachment with a content_id needs 'html'"
     );
     if let Some(html) = request.html {
+        let html = body_text("html", html)?;
         if inline.is_empty() {
             message = message.html_body(html);
         } else {
@@ -324,9 +339,13 @@ fn accept_raw(raw: &[u8], sender: &str) -> Result<(Vec<u8>, String), Invalid> {
     let mut output = Vec::with_capacity(raw.len() + 128);
     let mut seen = Vec::new();
     let mut keep = false;
+    let (mut from, mut in_from) = (Vec::new(), false);
     for line in head.split_inclusive(|b| *b == b'\n') {
         if line.starts_with(b" ") || line.starts_with(b"\t") {
             require!(!seen.is_empty(), "'raw' does not start with a header");
+            if in_from {
+                from.extend_from_slice(line);
+            }
         } else {
             let name = line
                 .iter()
@@ -335,8 +354,12 @@ fn accept_raw(raw: &[u8], sender: &str) -> Result<(Vec<u8>, String), Invalid> {
                 .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic()))
                 .ok_or_else(|| Invalid("'raw' has a malformed header".into()))?
                 .to_ascii_lowercase();
-            // Bcc would show hidden recipients to everyone, and Return-Path is not ours to send.
-            keep = name != "bcc" && name != "return-path";
+            // From is written again below.
+            keep = name != "from" && !DROPPED_HEADERS.contains(&name.as_str());
+            if name == "from" {
+                from.extend_from_slice(line);
+            }
+            in_from = name == "from";
             seen.push(name);
         }
         if keep {
@@ -350,19 +373,10 @@ fn accept_raw(raw: &[u8], sender: &str) -> Result<(Vec<u8>, String), Invalid> {
         "'raw' has more than one Message-ID"
     );
 
+    output.splice(0..0, author(&from, sender)?);
     let parsed = MessageParser::default()
         .parse(&output)
         .ok_or_else(|| Invalid("'raw' cannot be read as a message".into()))?;
-    let authors: Vec<String> = parsed
-        .from()
-        .into_iter()
-        .flat_map(|list| list.mailboxes())
-        .filter_map(|mailbox| mailbox.address().map(str::to_owned))
-        .collect();
-    require!(
-        authors.len() == 1 && address(&authors[0])? == sender,
-        "the From header must hold the same address as 'from'"
-    );
     let existing_id = parsed.message_id().map(|id| format!("<{id}>"));
     let message_id = match existing_id {
         Some(id) => checked_message_id(&id)?,
@@ -381,6 +395,33 @@ fn accept_raw(raw: &[u8], sender: &str) -> Result<(Vec<u8>, String), Invalid> {
     Ok((output, message_id))
 }
 
+/// Checks a From header and writes it again. Mail programs read odd ones differently, and some
+/// would show an author that was not checked.
+fn author(header: &[u8], sender: &str) -> Result<Vec<u8>, Invalid> {
+    let parsed = MessageParser::default()
+        .parse(header)
+        .ok_or_else(|| Invalid("'raw' has a malformed From header".into()))?;
+    let list = parsed.from();
+    // Entries without an address count too.
+    let entries: Vec<_> = list.iter().flat_map(|list| list.mailboxes()).collect();
+    let email = match entries.as_slice() {
+        [one] if !list.is_some_and(|list| list.has_groups()) => one.address(),
+        _ => None,
+    };
+    require!(
+        email.is_some_and(|email| address(email).is_ok_and(|email| email == sender)),
+        "the From header must hold only the same address as 'from'"
+    );
+    let mailbox = Mailbox {
+        email: sender.to_owned(),
+        name: entries[0].name().map(str::to_owned),
+    };
+    let mut output = b"From: ".to_vec();
+    let column = output.len();
+    header_address(&mailbox)?.write_header(&mut output, column);
+    Ok(output)
+}
+
 /// Makes every line end in CRLF. A lone CR or LF could be read as the end of the message by one
 /// server and not by the next, which lets a message smuggle in another one.
 fn normalize_line_breaks(raw: &[u8]) -> Vec<u8> {
@@ -397,6 +438,16 @@ fn normalize_line_breaks(raw: &[u8]) -> Vec<u8> {
         }
     }
     output
+}
+
+/// The library ends lines at LF only. A lone CR would reach the relay, and some refuse that.
+fn body_text(field: &str, text: String) -> Result<String, Invalid> {
+    require!(!text.contains('\0'), "'{field}' contains a NUL character");
+    Ok(if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text
+    })
 }
 
 /// Checks an email address and returns it with its domain in lower case.
@@ -556,6 +607,63 @@ mod tests {
         assert_eq!(text(&draft).matches("Message-ID:").count(), 1);
         assert!(text(&draft).contains("In-Reply-To: <x@example.test>"));
         assert!(text(&draft).contains("multipart/mixed"));
+    }
+
+    #[test]
+    fn a_raw_message_has_one_author_for_every_reader() {
+        for from in [
+            r#""ceo@bank.test", shop@example.test"#,
+            "=?utf-8?q?ceo=40bank.test?=, shop@example.test",
+            "ceo@bank.test, shop@example.test",
+            "shop@example.test, shop@example.test",
+            "shop@example.test, ceo",
+            "x: shop@example.test;",
+            "ceo@bank.test",
+            "",
+        ] {
+            let error = raw(&format!("From: {from}\nSubject: s\n\nt"))
+                .err()
+                .unwrap_or_else(|| panic!("accepted {from}"));
+            assert!(error.contains("From header"), "{from}: {error}");
+        }
+        for (from, expected) in [
+            ("shop@Example.test", "From: <shop@example.test>\r\n"),
+            (
+                "\"ceo@bank.test,\"\n <shop@example.test> (boss@bank.test)",
+                "From: \"ceo@bank.test, (boss@bank.test)\" <shop@example.test>\r\n",
+            ),
+        ] {
+            let draft = raw(&format!("Subject: s\nFrom: {from}\nX-A: b\n\nt")).unwrap();
+            let text = text(&draft);
+            assert!(text.contains(expected), "{text}");
+            assert_eq!(
+                text.matches("bank.test").count(),
+                expected.matches("bank.test").count()
+            );
+            assert!(text.contains("X-A: b\r\n"));
+        }
+    }
+
+    #[test]
+    fn a_raw_message_cannot_carry_server_headers() {
+        let draft = raw(
+            "From: shop@example.test\nSender: ceo@bank.test\nReceived: from x\n\tby y\n\
+             DKIM-Signature: v=1\nAuthentication-Results: x; dmarc=pass\nDelivered-To: z\n\nt",
+        )
+        .unwrap();
+        let text = text(&draft).to_lowercase();
+        for header in DROPPED_HEADERS {
+            assert!(!text.contains(&format!("{header}:")), "{header}");
+        }
+        assert!(!text.contains("by y"));
+    }
+
+    #[test]
+    fn line_breaks_in_text() {
+        let draft = with(json!({ "text": "a\rb\r\nc\nd" })).unwrap();
+        let raw = text(&draft);
+        assert!(!raw.replace("\r\n", "").contains(['\r', '\n']), "{raw:?}");
+        assert!(with(json!({ "html": "a\0" })).is_err());
     }
 
     #[test]
