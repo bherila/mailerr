@@ -6,7 +6,7 @@
 use crate::message::{Draft, hex};
 use anyhow::{Context, Result, anyhow, ensure};
 use hmac::{Hmac, KeyInit, Mac};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::{
@@ -24,6 +24,8 @@ use tokio::sync::watch;
 use ulid::Ulid;
 
 const DATABASE: &str = "mailerr.sqlite";
+/// How long to wait for another process that uses the database.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Why a restored queue is paused. Unlike a pause by hand, this also holds webhooks.
 const RESTORED: &str = "restored";
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -983,8 +985,15 @@ impl Store {
                 .connection
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            // If a command is reading right now, the next round does it.
-            connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            // If a command is reading right now, the next round does it. Everything else waits for
+            // this connection, so do not wait for the command here.
+            connection.busy_timeout(Duration::ZERO)?;
+            let cleaned = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            connection.busy_timeout(BUSY_TIMEOUT)?;
+            match cleaned {
+                Err(err) if err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {}
+                result => result?,
+            }
         }
         Ok(())
     }
@@ -1164,7 +1173,7 @@ fn connect(path: &Path, create: bool) -> Result<Connection> {
     flags.set(OpenFlags::SQLITE_OPEN_CREATE, create);
     let connection = Connection::open_with_flags(path, flags)
         .with_context(|| format!("cannot open {}", path.display()))?;
-    connection.busy_timeout(Duration::from_secs(10))?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
     connection.pragma_update(None, "synchronous", "FULL")?;
     // macOS needs this for a real flush. It does nothing elsewhere.
@@ -1938,6 +1947,26 @@ mod tests {
             .unwrap();
         store.clean_log().unwrap();
         assert!(!on_disk());
+    }
+
+    #[test]
+    fn cleaning_the_log_does_not_wait_for_readers() {
+        let dir = Dir::new();
+        let store = dir.open();
+        let reader = Connection::open(dir.0.join(DATABASE)).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        reader
+            .query_row("SELECT count(*) FROM messages", [], |_| Ok(()))
+            .unwrap();
+        relayed(&store, "a@example.test");
+        let start = std::time::Instant::now();
+        store.clean_log().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let log = dir.0.join(format!("{DATABASE}-wal"));
+        assert!(log.metadata().unwrap().len() > 0);
+        reader.execute_batch("COMMIT").unwrap();
+        store.clean_log().unwrap();
+        assert_eq!(log.metadata().unwrap().len(), 0);
     }
 
     #[test]
