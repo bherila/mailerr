@@ -35,12 +35,22 @@ curl http://127.0.0.1:8025/v1/messages \
            "subject": "Your receipt", "text": "Thank you!"}'
 ```
 
+## Laravel
+
+```sh
+composer require bherila/mailerr-laravel
+```
+
+adds a `mailerr` mail transport, so an application's mail goes through mailerr without other changes.
+See [Laravel](laravel/README.md).
+
 ## Documentation
 
 | Document | Covers |
 |---|---|
 | [API](docs/api.md) | Sending, status, received mail and errors |
 | [Webhooks](docs/webhooks.md) | Events, signatures and retries |
+| [Laravel](laravel/README.md) | The mail transport for Laravel applications |
 | [Design](docs/design.md) | The queue, recovery, retries, and what comes next |
 | [Operations](docs/operations.md) | Installation, receiving mail, reverse proxy, backups and commands |
 | [Development](docs/development.md) | Building, testing, CI and releases |

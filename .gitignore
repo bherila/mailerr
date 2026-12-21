@@ -3,3 +3,5 @@
 /data
 *.pem
 __pycache__/
+/vendor
+/composer.lock
