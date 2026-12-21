@@ -580,18 +580,31 @@ def operator_commands(directory):
     assert relay.recipients() == ["keep@example.test"], "a restored queue waits for review"
 
 
+def certificates(directory):
+    """Makes a certificate authority, and a certificate from it for localhost."""
+    (directory / "extensions").write_text(
+        "subjectAltName=DNS:localhost\nbasicConstraints=critical,CA:FALSE\n"
+        "extendedKeyUsage=serverAuth\n"
+    )
+    new_key = ["-newkey", "rsa:2048", "-nodes"]
+    for arguments in (
+        ["req", "-x509", *new_key, "-days", "30", "-subj", "/CN=Test CA",
+         "-keyout", "ca-key.pem", "-out", "ca.pem"],
+        ["req", *new_key, "-subj", "/CN=localhost", "-keyout", "key.pem", "-out", "request.pem"],
+        ["x509", "-req", "-in", "request.pem", "-CA", "ca.pem", "-CAkey", "ca-key.pem",
+         "-CAcreateserial", "-days", "30", "-extfile", "extensions", "-out", "cert.pem"],
+        ["verify", "-CAfile", "ca.pem", "cert.pem"],
+    ):
+        subprocess.run(["openssl", *arguments], cwd=directory, check=True, capture_output=True)
+
+
 @scenario
 def tls_is_verified(directory):
     base = pathlib.Path(directory)
-    subprocess.run(
-        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30",
-         "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
-         "-keyout", base / "key.pem", "-out", base / "cert.pem"],
-        check=True, capture_output=True,
-    )
+    certificates(base)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(base / "cert.pem", base / "key.pem")
-    trusted = {"SSL_CERT_FILE": str(base / "cert.pem")}
+    trusted = {"SSL_CERT_FILE": str(base / "ca.pem")}
     for tls in ("starttls", "implicit"):
         # macOS only trusts certificates in the keychain, so there is no trusted case there.
         for env in (None, trusted) if sys.platform == "linux" else (None,):
@@ -606,6 +619,8 @@ def tls_is_verified(directory):
             else:
                 wait_until(lambda: (r := server.recipient(sent["id"]))["response"] and r, "a refusal")
                 assert not relay.logins and not relay.messages, "nothing goes to an unknown server"
+                if sys.platform == "linux":
+                    assert "UnknownIssuer" in server.logs(), server.logs()
             server.kill()
     # A relay without STARTTLS must not get the password in plain text.
     relay = Relay()
