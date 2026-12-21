@@ -822,13 +822,21 @@ class Raw:
         self.lines = self.socket.makefile("rb")
         self.greeting = self.answer()
 
+    # The server may hang up while a command is on its way. The system then resets the connection,
+    # which is as much an end to it as a clean close: both read as an empty answer.
     def answer(self):
-        while (line := self.lines.readline().decode()) and line[3] == "-":
-            pass
+        try:
+            while (line := self.lines.readline().decode()) and line[3] == "-":
+                pass
+        except ConnectionResetError:
+            return ""
         return line.strip()
 
     def say(self, *commands):
-        self.socket.sendall("".join(f"{command}\r\n" for command in commands).encode())
+        try:
+            self.socket.sendall("".join(f"{command}\r\n" for command in commands).encode())
+        except (BrokenPipeError, ConnectionResetError):
+            return ""
         return [self.answer() for _ in commands][-1]
 
     def start(self, to="reply-1@in.shop.test"):
