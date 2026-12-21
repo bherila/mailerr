@@ -848,11 +848,10 @@ def strangers_cannot_misuse_it(directory):
         assert client.say(f"RCPT TO:<{to}>")[0] == "5", to
     assert client.say("DATA").startswith("503"), "nobody to send to"
     assert client.say("AUTH PLAIN AHgAeA==")[0] == "5", "there is no login"
-    for _ in range(9):
-        last = client.say("NONSENSE")
-        if last.startswith("421") or not last:
-            break
-    assert client.answer().startswith("421") or not client.answer(), "too many errors end it"
+    # That was eight errors, and the tenth ends it. Nothing may be sent after that, or the system
+    # could reset the connection before the last answer is read.
+    assert client.say("NONSENSE", "NONSENSE").startswith("500")
+    assert client.answer().startswith("421") and not client.answer()
 
     # A second message hidden behind line breaks that some servers take for the end.
     client = Raw(server)
