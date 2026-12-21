@@ -1,0 +1,41 @@
+[package]
+name = "mailerr"
+version = "0.1.0"
+edition = "2024"
+description = "Small self-hosted mail service with an HTTP API, a durable queue and signed webhooks"
+license = "MIT"
+repository = "https://github.com/bherila/mailerr"
+publish = false
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+getrandom = "0.4.4"
+hmac = "0.13"
+http-body-util = "0.1"
+mail-builder = { version = "2", default-features = false }
+mail-parser = "1"
+mail-send = { version = "0.7", default-features = false, features = ["aws-lc-rs", "tls12"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = "3"
+serde_json = "1"
+sha2 = "0.11"
+smtp-proto = "0.2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ulid = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
