@@ -1,0 +1,5 @@
+/target
+/mailerr.yaml
+/data
+*.pem
+__pycache__/
