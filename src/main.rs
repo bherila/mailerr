@@ -1,7 +1,9 @@
 mod api;
 mod config;
 mod deliver;
+mod inbound;
 mod message;
+mod smtp;
 mod store;
 mod systemd;
 mod webhook;
@@ -13,12 +15,13 @@ use config::Config;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use store::Store;
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::TcpListener,
     signal::unix::{SignalKind, signal},
     sync::watch,
     task::JoinSet,
 };
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 /// How long running deliveries get to finish. The rest resume at the next start.
@@ -26,6 +29,10 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 /// Commands change the queue from another process, which this one only notices by looking.
 const POLL: Duration = Duration::from_secs(5);
 const WEBHOOK_WORKERS: usize = 2;
+
+/// A connection, encrypted or not.
+trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 
 /// Small self-hosted mail service with an HTTP API, a durable queue and signed webhooks.
 #[derive(Parser)]
@@ -60,6 +67,10 @@ enum Command {
     Cancel { message: String },
     /// Send a webhook event again, or every event that was given up on
     ReplayEvents { event: Option<String> },
+    /// List addresses that get no more mail because they do not exist
+    Suppressions,
+    /// Allow an app's mail to an address again
+    Unsuppress { app: String, address: String },
     /// Write a copy of the queue to a new file, also while the server runs
     Backup { file: PathBuf },
     /// Put a backup in place of a lost queue. Sending starts paused
@@ -67,6 +78,8 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    // Everything written here, backups included, is for the owner only.
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
     let cli = Cli::parse();
     match cli.command {
         Some(Command::GenerateKey) => {
@@ -101,6 +114,9 @@ fn main() -> Result<()> {
         Command::Check => {
             routes(&config)?;
             endpoints(&config)?;
+            if let Some(settings) = &config.smtp {
+                smtp::tls(settings)?;
+            }
             ensure!(
                 config.data_dir.is_dir(),
                 "{} is not a directory",
@@ -129,6 +145,15 @@ fn main() -> Result<()> {
             let count = open()?.replay_events(event.as_deref())?;
             println!("Sending {count} events again.");
         }
+        Command::Suppressions => {
+            for entry in open()?.suppressions(None)? {
+                println!("{entry}");
+            }
+        }
+        Command::Unsuppress { app, address } => {
+            ensure!(open()?.unsuppress(&app, &address)?, "it was not suppressed");
+            println!("Mail to it is allowed again.");
+        }
         Command::Backup { file } => open()?.backup(&file)?,
         Command::Restore { file } => {
             store::restore(&config.data_dir, &file)?;
@@ -145,8 +170,29 @@ fn main() -> Result<()> {
 async fn run(config: Config) -> Result<()> {
     let routes = routes(&config)?;
     let endpoints = endpoints(&config)?;
-    let webhook_apps = endpoints.iter().map(|e| e.app.clone()).collect();
-    let store = Arc::new(Store::open(&config.data_dir, webhook_apps)?);
+    let options = store::Options {
+        webhook_apps: endpoints.iter().map(|e| e.app.clone()).collect(),
+        bounce_domains: config
+            .bounce_domains()
+            .map(|(domain, bounces)| (domain.to_owned(), bounces.to_owned()))
+            .collect(),
+        max_queued: config.limits.max_queued_per_app,
+        max_queued_bytes: config
+            .limits
+            .max_queued_mb_per_app
+            .saturating_mul(1024 * 1024),
+    };
+    let store = Arc::new(Store::open(&config.data_dir, options)?);
+    let mail_server = match smtp::Server::new(&config, store.clone())? {
+        None => None,
+        Some(server) => {
+            let address = config.smtp.as_ref().context("smtp settings")?.listen;
+            let listener = TcpListener::bind(address)
+                .await
+                .with_context(|| format!("cannot listen on {address}"))?;
+            Some((Arc::new(server), listener))
+        }
+    };
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("cannot listen on {}", config.listen))?;
@@ -183,31 +229,38 @@ async fn run(config: Config) -> Result<()> {
         }
     }
     let retention = Duration::from_secs(config.queue.retention_days * 24 * 60 * 60);
-    tasks.spawn(housekeeping(store.clone(), retention, stopped.clone()));
+    // Without the smtp section nothing new comes in, but what is there can still be fetched.
+    let keep_days = config
+        .smtp
+        .as_ref()
+        .map_or(config.queue.retention_days, |smtp| smtp.keep_days);
+    let keep_inbound = Duration::from_secs(keep_days * 24 * 60 * 60);
+    let max_inbound = config.smtp.as_ref().map_or(u64::MAX, |smtp| {
+        smtp.max_stored_mb.saturating_mul(1024 * 1024)
+    });
+    tasks.spawn(housekeeping(
+        store.clone(),
+        (retention, keep_inbound, max_inbound),
+        stopped.clone(),
+    ));
+    if let Some((server, listener)) = mail_server {
+        info!(address = %listener.local_addr()?, "receiving mail");
+        tasks.spawn(server.serve(listener, stopped.clone()));
+    }
 
     info!(address = %listener.local_addr()?, "listening");
-    let api = api::router(Arc::new(api::Api { config, store }));
-    tasks.spawn(async move {
-        let mut stopped = stopped;
-        axum::serve(listener, api)
-            .with_graceful_shutdown(async move {
-                let _ = stopped.wait_for(|stop| *stop).await;
-            })
-            .await?;
-        Ok(())
-    });
+    let api = Arc::new(api::Api { config, store });
+    tasks.spawn(api::serve(listener, api, stopped));
     systemd::notify("READY=1");
 
     let mut terminate = signal(SignalKind::terminate())?;
-    tokio::select! {
-        _ = terminate.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
-        // Every task runs until it is told to stop. Restarting is safer than limping on.
-        Some(result) = tasks.join_next() => {
-            result.context("a task crashed")??;
-            anyhow::bail!("a task stopped unexpectedly");
-        }
-    }
+    let ended = tokio::select! {
+        _ = terminate.recv() => None,
+        _ = tokio::signal::ctrl_c() => None,
+        // Every task runs until it is told to stop. Restarting is safer than limping on, but the
+        // others still get to finish: a delivery that is cut off is sent again.
+        Some(ended) = tasks.join_next() => Some(ended),
+    };
     info!("shutting down");
     systemd::notify("STOPPING=1");
     stop.send_replace(true);
@@ -215,26 +268,42 @@ async fn run(config: Config) -> Result<()> {
     if tokio::time::timeout(SHUTDOWN_GRACE, finish).await.is_err() {
         warn!("some deliveries were still running; they resume at the next start");
     }
+    if let Some(ended) = ended {
+        ended.context("a task crashed")??;
+        anyhow::bail!("a task stopped unexpectedly");
+    }
     Ok(())
 }
 
 async fn housekeeping(
     store: Arc<Store>,
-    retention: Duration,
+    (retention, keep_inbound, max_inbound): (Duration, Duration, u64),
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut rounds: u32 = 0;
     while !*stop.borrow() {
-        let expired = store.run(|store| store.expire()).await?;
-        if expired > 0 {
-            warn!(recipients = expired, "mail expired before it could be sent");
-        }
         // Every hour, and at the start.
-        if rounds.is_multiple_of(360) {
-            store.run(move |store| store.prune(retention)).await?;
+        let prune = rounds.is_multiple_of(360);
+        let round = store.run(move |store| {
+            let expired = store.expire()?;
+            if prune {
+                store.prune(retention, keep_inbound)?;
+            }
+            let dropped = store.make_room(max_inbound)?;
+            if dropped > 0 {
+                warn!(messages = dropped, "deleted old received mail to make room");
+            }
+            store.clean_log()?;
+            Ok(expired)
+        });
+        match round.await {
+            Ok(0) => {}
+            Ok(expired) => warn!(recipients = expired, "mail expired before it could be sent"),
+            Err(err) => error!("cannot clean up the queue: {err:#}"),
         }
         rounds = rounds.wrapping_add(1);
-        // Reached only while the database and the runtime both work.
+        // Not reached if the database or the runtime hangs. Errors count as alive: a restart does
+        // not fix a full disk, and it would send again what the workers are trying to record.
         systemd::notify("WATCHDOG=1");
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(10)) => {}
@@ -242,6 +311,20 @@ async fn housekeeping(
         }
     }
     Ok(())
+}
+
+/// Returns once the server should stop.
+async fn told_to_stop(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stop| *stop).await;
+}
+
+/// Reports a problem with the queue, and waits a little before the next try.
+async fn trouble(what: &str, err: &anyhow::Error, stop: &mut watch::Receiver<bool>) {
+    error!("{what}: {err:#}");
+    tokio::select! {
+        _ = tokio::time::sleep(POLL) => {}
+        _ = stop.changed() => {}
+    }
 }
 
 /// Waits until there may be work: a change, the next retry, or a regular look.

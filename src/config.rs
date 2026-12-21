@@ -22,6 +22,8 @@ pub struct Config {
     /// Sending domains, and how mail from each one leaves.
     pub domains: BTreeMap<String, Domain>,
     pub apps: BTreeMap<String, App>,
+    /// Receives mail. Without it, mailerr only sends.
+    pub smtp: Option<Smtp>,
     #[serde(default)]
     pub limits: Limits,
     #[serde(default)]
@@ -58,6 +60,66 @@ pub enum RelayTls {
 #[serde(deny_unknown_fields)]
 pub struct Domain {
     pub relay: String,
+    /// Asks for bounces at a return address in this domain, whose MX must point to this server.
+    pub bounce_domain: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Smtp {
+    #[serde(default = "default_smtp_listen")]
+    pub listen: SocketAddr,
+    /// Offers STARTTLS. Read at startup.
+    pub certificate_file: Option<PathBuf>,
+    pub private_key_file: Option<PathBuf>,
+    /// Which app gets which mail. The first match counts, and everything else is refused.
+    #[serde(default)]
+    pub routes: Vec<Route>,
+    #[serde(default = "default_inbound_bytes")]
+    pub max_message_bytes: usize,
+    #[serde(default = "default_smtp_connections")]
+    pub max_connections: usize,
+    #[serde(default = "default_address_connections")]
+    pub max_connections_per_address: usize,
+    #[serde(default = "default_messages_per_minute")]
+    pub max_messages_per_minute_per_address: u32,
+    /// How long received mail can be fetched.
+    #[serde(default = "default_keep_days")]
+    pub keep_days: u64,
+    /// Refuses mail for now when the received mail kept takes this much space, so that strangers
+    /// cannot fill the disk.
+    #[serde(default = "default_stored_mb")]
+    pub max_stored_mb: u64,
+    /// Used to check senders, instead of the system's DNS servers.
+    pub dns_server: Option<SocketAddr>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    /// An address, with at most one `*` before the `@`.
+    pub address: String,
+    pub app: String,
+}
+
+impl Route {
+    pub fn matches(&self, address: &str) -> bool {
+        let (Some((pattern, domain)), Some((local, to))) =
+            (self.address.rsplit_once('@'), address.rsplit_once('@'))
+        else {
+            return false;
+        };
+        let (pattern, local) = (pattern.to_ascii_lowercase(), local.to_ascii_lowercase());
+        domain.eq_ignore_ascii_case(to)
+            && match pattern.split_once('*') {
+                None => pattern == local,
+                Some((start, end)) => {
+                    local.len() >= start.len() + end.len()
+                        && local.starts_with(start)
+                        && local.ends_with(end)
+                }
+            }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +145,9 @@ pub struct Limits {
     pub max_recipients: usize,
     /// New mail is refused below this much free disk space.
     pub min_free_disk_mb: u64,
+    /// What one app can have waiting, so that it cannot fill the queue for the others.
+    pub max_queued_per_app: u64,
+    pub max_queued_mb_per_app: u64,
 }
 
 impl Default for Limits {
@@ -91,6 +156,8 @@ impl Default for Limits {
             max_message_bytes: 10 * 1024 * 1024,
             max_recipients: 50,
             min_free_disk_mb: 1024,
+            max_queued_per_app: 10_000,
+            max_queued_mb_per_app: 1024,
         }
     }
 }
@@ -146,6 +213,14 @@ impl Config {
         {
             *file = base.join(&*file);
         }
+        if let Some(smtp) = &mut self.smtp {
+            for file in [&mut smtp.certificate_file, &mut smtp.private_key_file]
+                .into_iter()
+                .flatten()
+            {
+                *file = base.join(&*file);
+            }
+        }
     }
 
     fn validate(&self) -> Result<()> {
@@ -195,6 +270,16 @@ impl Config {
                 "domain '{name}': there is no relay '{}'",
                 domain.relay
             );
+            if let Some(bounces) = &domain.bounce_domain {
+                ensure!(
+                    is_domain(bounces),
+                    "domain '{name}': bounce_domain must be a lower-case domain name"
+                );
+                ensure!(
+                    self.smtp.is_some(),
+                    "domain '{name}': bounce_domain needs an smtp section to receive bounces"
+                );
+            }
         }
 
         let mut hashes = BTreeSet::new();
@@ -236,7 +321,62 @@ impl Config {
                 );
             }
         }
+        if let Some(smtp) = &self.smtp {
+            self.validate_smtp(smtp)?;
+        }
         Ok(())
+    }
+
+    fn validate_smtp(&self, smtp: &Smtp) -> Result<()> {
+        ensure!(
+            smtp.certificate_file.is_some() == smtp.private_key_file.is_some(),
+            "smtp: set both certificate_file and private_key_file, or neither"
+        );
+        ensure!(
+            smtp.max_message_bytes > 0
+                && smtp.max_connections > 0
+                && smtp.max_connections_per_address > 0
+                && smtp.max_messages_per_minute_per_address > 0,
+            "smtp: limits must be above zero"
+        );
+        // An event is retried for three days, and refers to the mail.
+        ensure!(smtp.keep_days >= 4, "smtp.keep_days must be at least 4");
+        let bounce_domains: BTreeSet<_> = self.bounce_domains().map(|(_, to)| to).collect();
+        ensure!(
+            !smtp.routes.is_empty() || !bounce_domains.is_empty(),
+            "smtp: nothing to receive; add routes, or a bounce_domain to a domain"
+        );
+        for route in &smtp.routes {
+            let address = &route.address;
+            let (local, domain) = address.rsplit_once('@').unwrap_or_default();
+            ensure!(
+                !local.is_empty()
+                    && local.bytes().all(|b| b.is_ascii_graphic() && b != b'@')
+                    && local.matches('*').count() <= 1
+                    && is_domain(domain),
+                "smtp.routes: '{address}' must look like reply-*@in.example.test"
+            );
+            ensure!(
+                !bounce_domains.contains(domain),
+                "smtp.routes: '{address}' is in a bounce_domain, which only receives bounces"
+            );
+            let app = self.apps.get(&route.app).with_context(|| {
+                format!("smtp.routes: '{address}': there is no app '{}'", route.app)
+            })?;
+            ensure!(
+                app.webhook.is_some(),
+                "smtp.routes: '{address}': app '{}' needs a webhook to receive mail",
+                route.app
+            );
+        }
+        Ok(())
+    }
+
+    /// Sending domains that ask for bounces, and where.
+    pub fn bounce_domains(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.domains
+            .iter()
+            .filter_map(|(name, domain)| Some((name.as_str(), domain.bounce_domain.as_deref()?)))
     }
 }
 
@@ -300,6 +440,34 @@ fn default_listen() -> SocketAddr {
     SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8025)
 }
 
+fn default_smtp_listen() -> SocketAddr {
+    SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 25)
+}
+
+fn default_inbound_bytes() -> usize {
+    25 * 1024 * 1024
+}
+
+fn default_smtp_connections() -> usize {
+    50
+}
+
+fn default_address_connections() -> usize {
+    10
+}
+
+fn default_messages_per_minute() -> u32 {
+    60
+}
+
+fn default_stored_mb() -> u64 {
+    2048
+}
+
+fn default_keep_days() -> u64 {
+    7
+}
+
 fn default_relay_port() -> u16 {
     587
 }
@@ -333,6 +501,9 @@ mod tests {
         assert!(error("https://", "http://").contains("must use https"));
         assert!(error("from_domains: [", "from_domains: [other.test, ").contains("other.test"));
         assert!(error("listen:", "lissten:").contains("lissten"));
+        assert!(error("reply-*@in.", "reply-*@bounces.").contains("only receives bounces"));
+        assert!(error("reply-*@in.", "re*ply-*@in.").contains("must look like"));
+        assert!(error("      app: shop", "      app: other").contains("no app 'other'"));
     }
 
     #[test]
@@ -340,6 +511,25 @@ mod tests {
         Config::parse(&EXAMPLE.replacen("https://shop.example.test", "http://127.0.0.1:9", 1))
             .unwrap();
         assert!(is_loopback("[::1]") && !is_loopback("127.0.0.1.example.test"));
+    }
+
+    #[test]
+    fn routes() {
+        let matches = |pattern: &str, address| {
+            let (address_, app) = (pattern.into(), "shop".into());
+            Route {
+                address: address_,
+                app,
+            }
+            .matches(address)
+        };
+        assert!(matches("r-*@in.example.test", "R-Abc@IN.example.test"));
+        assert!(matches("*@in.example.test", "anything@in.example.test"));
+        assert!(matches("help@in.example.test", "help@in.example.test"));
+        assert!(!matches("r-*@in.example.test", "x-r-a@in.example.test"));
+        assert!(!matches("r-*@in.example.test", "r-a@example.test"));
+        assert!(!matches("ab*ba@in.example.test", "aba@in.example.test"));
+        assert!(!matches("help@in.example.test", "help"));
     }
 
     #[test]

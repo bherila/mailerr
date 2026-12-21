@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end tests: the real binary, a scripted relay and a scripted webhook receiver.
+"""End-to-end tests: the real binary, with a scripted relay, webhook receiver and DNS server.
 
 Every scenario has its own server, ports and directory, so they run at the same time.
 """
@@ -17,9 +17,13 @@ import os
 import pathlib
 import random
 import re
+import resource
 import signal
+import smtplib
 import socket
+import sqlite3
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -55,7 +59,7 @@ class Relay:
     def __init__(self, script=None, tls=None, context=None, idle=None, port=0):
         self.script = script or (lambda stage, address, attempt: None)
         self.tls, self.context, self.idle = tls, context, idle
-        self.messages, self.stalled, self.connections = [], [], 0
+        self.messages, self.stalled, self.connections, self.open = [], [], 0, 0
         self.logins = []
         self.attempts = collections.Counter()
         self.lock = threading.Lock()
@@ -81,6 +85,8 @@ class Relay:
         self.socket.close()
 
     def serve(self, client):
+        with self.lock:
+            self.open += 1
         try:
             if self.tls == "implicit":
                 client = self.context.wrap_socket(client, server_side=True)
@@ -89,6 +95,8 @@ class Relay:
             pass
         finally:
             client.close()
+            with self.lock:
+                self.open -= 1
 
     def step(self, client, stage, address, attempt, default):
         """Answers one command. Returns whether it was accepted."""
@@ -208,16 +216,51 @@ class Receiver:
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
     def kinds(self, recipient):
-        found = [e for e in list(self.events) if e["data"]["recipient"] == recipient]
+        found = [e for e in list(self.events) if e["data"].get("recipient") == recipient]
         return sorted((e["type"].removeprefix("message.") for e in found))
 
 
+class Dns:
+    """Answers TXT questions from a dictionary. Names that are not in it do not exist."""
+
+    def __init__(self, records):
+        self.records = records
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.socket.bind(("127.0.0.1", 0))
+        self.port = self.socket.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            packet, client = self.socket.recvfrom(4096)
+            at, labels = 12, []
+            while packet[at]:
+                labels.append(packet[at + 1:at + 1 + packet[at]].decode().lower())
+                at += 1 + packet[at]
+            question = packet[12:at + 5]
+            kind = struct.unpack("!H", packet[at + 1:at + 3])[0]
+            text = self.records.get(".".join(labels))
+            if text == "silence":
+                continue
+            answer = b""
+            if text is not None and kind == 16:
+                parts = [text[i:i + 255].encode() for i in range(0, len(text), 255)]
+                data = b"".join(bytes([len(part)]) + part for part in parts)
+                answer = b"\xc0\x0c" + struct.pack("!HHIH", 16, 1, 60, len(data)) + data
+            flags = 0x8180 if text is not None else 0x8183
+            header = packet[:2] + struct.pack("!HHHHH", flags, 1, bool(answer), 0, 0)
+            self.socket.sendto(header + question + answer, client)
+
+
 class Server:
-    def __init__(self, directory, relay, webhook=None, tls="none", login=False, extra="", env=None):
+    """With `smtp`, more settings of that section or "", it also receives mail."""
+
+    def __init__(self, directory, relay, webhook=None, tls="none", login=False, extra="", env=None,
+                 smtp=None, dns=None):
         self.dir = pathlib.Path(directory)
         self.env = {**os.environ, **(env or {})}
         (self.dir / "data").mkdir()
-        self.port = free_port()
+        self.port, self.smtp_port = free_port(), free_port()
         self.keys = {}
         apps = ""
         for app in ("shop", "other"):
@@ -231,11 +274,17 @@ class Server:
         (self.dir / "webhook-secret").write_text(WEBHOOK_SECRET + "\n")
         (self.dir / "password").write_text("pass word\n")
         credentials = "    username: user\n    password_file: password\n" if login else ""
+        bounces = ""
+        if smtp is not None:
+            bounces = ", bounce_domain: bounces.shop.test"
+            extra += (f"smtp:\n  listen: 127.0.0.1:{self.smtp_port}\n"
+                      f"  dns_server: 127.0.0.1:{(dns or Dns({})).port}\n"
+                      "  routes:\n    - {address: reply-*@in.shop.test, app: shop}\n" + smtp)
         self.config = self.dir / "mailerr.yaml"
         self.config.write_text(
             f"listen: 127.0.0.1:{self.port}\nhostname: mail.example.test\ndata_dir: data\n"
             f"relays:\n  main:\n    host: localhost\n    port: {relay.port}\n    tls: {tls}\n{credentials}"
-            "domains:\n  shop.test: {relay: main}\n  other.test: {relay: main}\n"
+            f"domains:\n  shop.test: {{relay: main{bounces}}}\n  other.test: {{relay: main}}\n"
             f"apps:\n{apps}queue:\n  first_retry_seconds: 1\n{extra}"
         )
         self.command("check")
@@ -278,7 +327,10 @@ class Server:
         headers = {"authorization": f"Bearer {self.keys.get(key, key)}", **(headers or {})}
         connection.request(method, path, json.dumps(body) if body is not None else None, headers)
         response = connection.getresponse()
-        result = response.status, json.loads(response.read())
+        content = response.read()
+        if response.getheader("content-type") == "application/json":
+            content = json.loads(content)
+        result = response.status, content
         connection.close()
         return result
 
@@ -288,6 +340,11 @@ class Server:
         status, result = self.request("POST", "/v1/messages", body, headers=headers)
         assert status == 202, result
         return result
+
+    def deliver(self, sender, to, content, **options):
+        """Hands over mail as another mail server would."""
+        with smtplib.SMTP("127.0.0.1", self.smtp_port, "mx.example.test", 40, **options) as client:
+            client.sendmail(sender, to, content)
 
     def recipient(self, id, index=0):
         return self.request("GET", f"/v1/messages/{id}")[1]["recipients"][index]
@@ -462,6 +519,15 @@ def closed_idle_connections_cost_nothing(directory):
 
 
 @scenario
+def unused_connections_are_closed(directory):
+    relay = Relay()
+    server = Server(directory, relay)
+    server.wait_for(server.send("a@example.test")["id"], "relayed")
+    assert relay.open == 1, "kept for the next message"
+    wait_until(lambda: relay.open == 0, "the connection to close", 13)
+
+
+@scenario
 def mail_expires(directory):
     relay, hook = Relay(lambda stage, *_: "451 later" if stage == "rcpt" else None), Receiver(SECRET)
     server = Server(directory, relay, hook)
@@ -563,6 +629,7 @@ def operator_commands(directory):
     assert server.request("GET", "/healthz")[1] == {"status": "paused"}
     backup = str(server.dir / "backup")
     server.command("backup", backup)
+    assert os.stat(backup).st_mode & 0o777 == 0o600, "it holds mail"
     assert "drop@example.test" in server.command("queue")
     server.command("cancel", dropped["id"])
     server.command("resume")
@@ -633,6 +700,420 @@ def tls_is_verified(directory):
     server.kill()
 
 
+REPLY = b"""From: Ann <ann@example.test>\r
+To: reply-7@in.shop.test\r
+Subject: Re: Hi\r
+Message-ID: <reply@example.test>\r
+In-Reply-To: <1@shop.test>\r
+Content-Type: multipart/mixed; boundary=x\r
+\r
+--x\r
+Content-Type: text/plain; charset=utf-8\r
+\r
+Thanks!\r
+.\r
+..two\r
+--x\r
+Content-Type: text/html\r
+Content-Disposition: attachment; filename="page.html"\r
+\r
+<script>\r
+--x--\r
+"""
+
+
+def received(hook):
+    return [e["data"] for e in list(hook.events) if e["type"] == "message.received"]
+
+
+def signed(directory, content):
+    """Adds a DKIM signature (simple/simple) by example.test, and returns the DNS record too."""
+    key = pathlib.Path(directory) / "dkim.pem"
+    subprocess.run(["openssl", "genrsa", "-out", key, "2048"], check=True, capture_output=True)
+    public = subprocess.run(["openssl", "rsa", "-in", key, "-pubout", "-outform", "DER"],
+                            check=True, capture_output=True).stdout
+    head, body = content.split(b"\r\n\r\n", 1)
+    line = next(l for l in head.split(b"\r\n") if l.startswith(b"From:"))
+    digest = base64.b64encode(hashlib.sha256(body).digest()).decode()
+    signature = (f"DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=example.test; s=k; "
+                 f"h=From; bh={digest}; b=").encode()
+    value = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key],
+                           input=line + b"\r\n" + signature, check=True, capture_output=True).stdout
+    record = "v=DKIM1; k=rsa; p=" + base64.b64encode(public).decode()
+    return signature + base64.b64encode(value) + b"\r\n" + content, record
+
+
+@scenario
+def receives_replies(directory):
+    hook, dns = Receiver(SECRET), Dns({"_dmarc.example.test": "v=DMARC1; p=reject"})
+    server = Server(directory, Relay(), hook, smtp="", dns=dns)
+    content, dns.records["k._domainkey.example.test"] = signed(directory, REPLY)
+    forged = b"Authentication-Results: mail.example.test; dmarc=pass header.from=forged.test\r\n"
+    # The sender's server repeats itself, because it did not get our answer the first time.
+    for _ in range(2):
+        server.deliver("bounce@list.test", ["Reply-7@IN.shop.test"], forged + content)
+    # A copy that somebody changed on the way.
+    server.deliver("bounce@list.test", ["reply-7@in.shop.test"], content.replace(b"Thanks", b"Spanks"))
+    wait_until(lambda: len(received(hook)) == 2, "two events")
+    first, changed = received(hook)
+    assert first["authentication"] == {
+        "dmarc": "pass", "from_domain": "example.test", "spf": "none",
+        "dkim": [{"domain": "example.test", "result": "pass"}],
+    }, first
+    assert changed["authentication"]["dmarc"] == "fail", changed
+    assert first["from"] == {"email": "ann@example.test", "name": "Ann"}
+    assert first["recipients"] == ["Reply-7@IN.shop.test"] and first["subject"] == "Re: Hi"
+    assert first["text"].splitlines()[:3] == ["Thanks!", ".", "..two"], first["text"]
+    assert first["html"] is None and first["automatic"] is False
+    assert first["in_reply_to"] == ["<1@shop.test>"]
+    assert [a["filename"] for a in first["attachments"]] == ["page.html"]
+
+    path = f"/v1/inbound/{first['id']}"
+    assert server.request("GET", path) == (200, first)
+    status, raw = server.request("GET", path + "/raw")
+    assert status == 200 and raw.endswith(content), raw
+    assert b"forged.test" not in raw and raw.count(b"Authentication-Results:") == 1
+    assert b"dmarc=pass header.from=example.test" in raw
+    assert server.request("GET", path + "/attachments/0") == (200, b"<script>")
+    assert server.request("GET", path + "/attachments/1")[0] == 404
+    for suffix in ("", "/raw", "/attachments/0"):
+        assert server.request("GET", path + suffix, key="other")[0] == 404
+        assert server.request("GET", path + suffix, key="mk_wrong")[0] == 401
+    assert "ann@" not in server.logs(), "no addresses in the log"
+
+
+@scenario
+def senders_are_checked(directory):
+    hook = Receiver(SECRET)
+    strict = "v=DMARC1; p=reject"
+    dns = Dns({
+        "good.test": "v=spf1 ip4:127.0.0.1 -all", "_dmarc.good.test": strict,
+        "bad.test": "v=spf1 -all", "_dmarc.bad.test": strict,
+        "slow.test": "silence", "_dmarc.slow.test": "silence",
+    })
+    server = Server(directory, Relay(), hook, smtp="", dns=dns)
+
+    def check(sender, author):
+        content = f"From: <{author}>\r\nSubject: {sender} {author}\r\n\r\nHi\r\n".encode()
+        server.deliver(sender, ["reply-1@in.shop.test"], content)
+        found = wait_until(lambda: [m for m in received(hook)
+                                    if m["subject"] == f"{sender} {author}"], "the event", 45)
+        return found[0]["authentication"]["spf"], found[0]["authentication"]["dmarc"]
+
+    cases = {
+        ("a@good.test", "a@good.test"): ("pass", "pass"),
+        ("a@bad.test", "a@bad.test"): ("fail", "fail"),
+        # Passes for a domain that is not the one people see.
+        ("a@good.test", "a@bad.test"): ("pass", "fail"),
+        ("a@none.test", "a@none.test"): ("none", "none"),
+        # Without an answer from DNS, mail comes in, but never as genuine.
+        ("a@slow.test", "a@slow.test"): ("temperror", "temperror"),
+    }
+    with concurrent.futures.ThreadPoolExecutor(len(cases)) as pool:
+        results = dict(zip(cases, pool.map(lambda case: check(*case), cases)))
+    assert results == cases, results
+
+
+class Raw:
+    """Speaks SMTP without the good manners of a library."""
+
+    def __init__(self, server):
+        self.socket = socket.create_connection(("127.0.0.1", server.smtp_port), 15)
+        self.lines = self.socket.makefile("rb")
+        self.greeting = self.answer()
+
+    def answer(self):
+        while (line := self.lines.readline().decode()) and line[3] == "-":
+            pass
+        return line.strip()
+
+    def say(self, *commands):
+        self.socket.sendall("".join(f"{command}\r\n" for command in commands).encode())
+        return [self.answer() for _ in commands][-1]
+
+    def start(self, to="reply-1@in.shop.test"):
+        return self.say("EHLO x.test", "MAIL FROM:<a@example.test>", f"RCPT TO:<{to}>")
+
+
+@scenario
+def strangers_cannot_misuse_it(directory):
+    hook = Receiver(SECRET)
+    server = Server(directory, Relay(), hook,
+                    smtp="  max_message_bytes: 600000\n  max_connections_per_address: 3\n")
+    # Not a way to send mail elsewhere, whoever asks.
+    client = Raw(server)
+    client.say("EHLO mail.example.test", "MAIL FROM:<news@shop.test>")
+    for to in ("victim@example.test", "news@shop.test", "x@in.shop.test", "victim%example.test@shop.test",
+               "reply-1@in.shop.test@example.test", "b-1-00000000000000000000@bounces.shop.test"):
+        assert client.say(f"RCPT TO:<{to}>")[0] == "5", to
+    assert client.say("DATA").startswith("503"), "nobody to send to"
+    assert client.say("AUTH PLAIN AHgAeA==")[0] == "5", "there is no login"
+    for _ in range(9):
+        last = client.say("NONSENSE")
+        if last.startswith("421") or not last:
+            break
+    assert client.answer().startswith("421") or not client.answer(), "too many errors end it"
+
+    # A second message hidden behind line breaks that some servers take for the end.
+    client = Raw(server)
+    client.start()
+    assert client.say("DATA").startswith("354")
+    hidden = b"\r\nMAIL FROM:<ceo@example.test>\r\nRCPT TO:<reply-2@in.shop.test>\r\nDATA\r\nBoo\r\n"
+    client.socket.sendall(b"Subject: one\r\n\r\nHi\n.\n" + hidden + b"\n.\r\n" + hidden
+                          + b"\r.\r\n" + hidden + b"\r\n.\r\n")
+    assert client.answer().startswith("250")
+    assert client.say("NOOP").startswith("250 2.0.0"), "nothing else was read as a command"
+    wait_until(lambda: received(hook), "the message")
+
+    for content, answer in (
+        # Some programs would see a second author here.
+        (b"X-A: b\rFrom: ceo@example.test\r\nFrom: a@example.test\r\n\r\nHi", "554"),
+        (b"X-A: b\nFrom: ceo@example.test\r\n\r\nHi", "554"),
+        (b"no header at all", "554"),
+    ):
+        client.start()
+        client.say("DATA")
+        client.socket.sendall(content + b"\r\n.\r\n")
+        assert client.answer().startswith(answer), content
+
+    # Size, by announcement, by content, by one long line and by headers.
+    assert client.say("MAIL FROM:<a@example.test> SIZE=700000").startswith("552")
+    for content in (b"a" * 78 + b"\r\n") * 9000, b"a" * 700_000, b"X: " + b"a" * 150_000 + b"\r\n\r\nHi":
+        client.start()
+        client.say("DATA")
+        client.socket.sendall(content + b"\r\n.\r\n")
+        assert client.answer().startswith("552")
+    client.start()
+    for _ in range(99):
+        client.say("RCPT TO:<reply-1@in.shop.test>")
+    for number in range(2, 101):
+        assert client.say(f"RCPT TO:<reply-{number}@in.shop.test>").startswith("250")
+    assert client.say("RCPT TO:<reply-101@in.shop.test>").startswith("452")
+
+    others = [Raw(server), Raw(server)]
+    assert Raw(server).greeting.startswith("421"), "three connections at most"
+    assert client.say("QUIT").startswith("221")
+    others.append(wait_until(lambda: (c := Raw(server)).greeting.startswith("220") and c, "room"))
+    time.sleep(0.5)
+    assert len(received(hook)) == 1, received(hook)
+
+
+@scenario
+def floods_stay_small(directory):
+    """Small messages that become large when they are taken apart."""
+    hook = Receiver(SECRET)
+    server = Server(directory, Relay(), hook, smtp="  max_messages_per_minute_per_address: 40\n")
+    content = b"From: a@example.test\r\nSubject: %d\r\nTo: " + b"a," * 60_000 + b"\r\n\r\nHi\r\n"
+    memory = []
+
+    def attack(number):
+        client = Raw(server)
+        for part in range(4):
+            assert client.start().startswith("250")
+            client.say("DATA")
+            client.socket.sendall(content % (number * 10 + part) + b".\r\n")
+            assert client.answer().startswith("250")
+            used = subprocess.run(["ps", "-o", "rss=", "-p", str(server.process.pid)],
+                                  capture_output=True, text=True, check=True).stdout
+            memory.append(int(used) // 1024)
+        client.say("QUIT")
+
+    with concurrent.futures.ThreadPoolExecutor(10) as pool:
+        list(pool.map(attack, range(10)))
+    disk = sum(file.stat().st_size for file in (server.dir / "data").iterdir()) // 1024**2
+    print(f"    {max(memory)} MB of memory, {disk} MB on disk for {40 * len(content) // 1024**2} MB of mail")
+    assert max(memory) < 300 and disk < 20
+    client = Raw(server)
+    client.say("EHLO x.test")
+    assert client.say("MAIL FROM:<a@example.test>").startswith("451"), "that was enough for a minute"
+    # Sending is not affected.
+    server.wait_for(server.send("a@example.test")["id"], "relayed")
+
+
+@scenario
+def idle_api_clients_make_room(directory):
+    server = Server(directory, Relay())
+    clients = [socket.create_connection(("127.0.0.1", server.port), 5) for _ in range(1100)]
+    for client in clients[:1000]:
+        client.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: x\r\n")
+    server.wait_for(server.send("a@example.test")["id"], "relayed")
+    for client in clients:
+        client.close()
+
+
+@scenario
+def a_locked_database_causes_no_duplicates(directory):
+    """A delivery whose result cannot be recorded for now is not sent again, or cut off."""
+    relay = Relay(lambda stage, *_: time.sleep(2) if stage == "content" else None)
+    server = Server(directory, relay)
+    sent = server.send("a@example.test")
+    wait_until(lambda: relay.attempts, "sending to start")
+    other = sqlite3.connect(server.dir / "data" / "mailerr.sqlite", isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    # Longer than anything waits for the lock.
+    time.sleep(13)
+    other.execute("ROLLBACK")
+    assert server.wait_for(sent["id"], "relayed")["attempts"] == 1
+    assert server.process.poll() is None and "locked" in server.logs()
+    assert len(relay.messages) == 1
+
+
+@scenario
+def one_app_cannot_fill_the_queue(directory):
+    server = Server(directory, Relay(), extra="limits:\n  max_queued_per_app: 2\n")
+    server.command("pause")
+    server.send("a@example.test", "b@example.test")
+    body = {"from": "a@shop.test", "to": ["c@example.test"], "text": "t"}
+    status, result = server.request("POST", "/v1/messages", body)
+    assert status == 429 and result["error"]["code"] == "queue_full", result
+    body["from"] = "a@other.test"
+    assert server.request("POST", "/v1/messages", body, key="other")[0] == 202
+
+
+@scenario
+def storage_is_limited(directory):
+    hook = Receiver(SECRET)
+    relay = Relay()
+    server = Server(directory, relay, hook, smtp="  max_stored_mb: 1\n")
+    server.deliver("a@example.test", ["reply-1@in.shop.test"], b"Subject: x\r\n\r\n" + b"a\r\n" * 400_000)
+    client = Raw(server)
+    client.say("EHLO x.test")
+    client.say("MAIL FROM:<>")
+    assert client.say("RCPT TO:<reply-1@in.shop.test>").startswith("452"), "full, but only for now"
+    # Bounces are not kept, so they still get in.
+    server.wait_for(server.send("gone@example.test")["id"], "relayed")
+    assert client.say(f"RCPT TO:<{relay.messages[-1][0]}>").startswith("250")
+    # The app knows about the old message, so that one makes room.
+    wait_until(lambda: client.say("RCPT TO:<reply-1@in.shop.test>").startswith("250"), "room", 15)
+    # Sending goes on.
+    server.wait_for(server.send("a@example.test")["id"], "relayed")
+
+
+def report(action, status, text):
+    return (f"From: MAILER-DAEMON@example.test\r\nSubject: Undelivered\r\nAuto-Submitted: auto-replied\r\n"
+            f"Content-Type: multipart/report; report-type=delivery-status; boundary=x\r\n\r\n"
+            f"--x\r\n\r\nSorry\r\n--x\r\nContent-Type: message/delivery-status\r\n\r\n"
+            f"Reporting-MTA: dns; mx.example.test\r\n\r\nFinal-Recipient: rfc822; x@example.test\r\n"
+            f"Action: {action}\r\nStatus: {status}\r\nDiagnostic-Code: smtp; {text}\r\n--x--\r\n").encode()
+
+
+@scenario
+def bounces(directory):
+    relay = Relay(lambda *step: "451 Greylisted" if step == ("rcpt", "gone@example.test", 1) else None)
+    senders = []
+    script = relay.script
+    relay.script = lambda stage, address, attempt: (
+        senders.append(address) if stage == "mail" else script(stage, address, attempt))
+    hook = Receiver(SECRET)
+    server = Server(directory, relay, hook, smtp="")
+    names = ["gone", "full", "odd", "away", "late"]
+    sent = server.send(*[f"{name}@example.test" for name in names])
+    for index in range(len(names)):
+        server.wait_for(sent["id"], "relayed", index)
+    paths = {to.split("@")[0]: sender for sender, to, _ in relay.messages}
+    assert len(set(paths.values())) == 5 and senders.count(paths["gone"]) == 2, senders
+    assert all(path.endswith("@bounces.shop.test") for path in paths.values()), paths
+    assert b"From: <news@shop.test>" in relay.messages[0][2]
+
+    server.deliver("", [paths["late"]], report("delayed", "4.4.1", "still trying"))
+    server.deliver("", [paths["away"]], b"Subject: Away\r\nAuto-Submitted: auto-replied\r\n\r\nHi\r\n")
+    server.deliver("", [paths["odd"]], b"Subject: Returned mail\r\n\r\nNope\r\n")
+    server.deliver("", [paths["full"]], report("failed", "4.2.2", "452 4.2.2 Mailbox full"))
+    for _ in range(2):
+        server.deliver("", [paths["gone"].upper()], report("failed", "5.0.0", "550 5.1.1 No such user"))
+    bounced = wait_until(lambda: len(f := [e["data"] for e in list(hook.events)
+                                          if e["type"] == "message.bounced"]) == 3 and f, "bounces")
+    kinds = {data["recipient"].split("@")[0]: data["bounce"]["type"] for data in bounced}
+    assert kinds == {"gone": "hard", "full": "soft", "odd": "unknown"}, kinds
+    status = server.recipient(sent["id"])
+    assert status["status"] == "bounced" and status["response"]["enhanced_code"] == "5.1.1", status
+    for name in ("away", "late"):
+        assert server.recipient(sent["id"], names.index(name))["status"] == "relayed"
+
+    # Only the address that does not exist gets no more mail, and only from this app.
+    again = server.send("Gone@example.test", "full@example.test")
+    assert server.recipient(again["id"])["status"] == "suppressed"
+    server.wait_for(again["id"], "relayed", 1)
+    wait_until(lambda: "suppressed" in hook.kinds("Gone@example.test"), "the event")
+    listed = server.request("GET", "/v1/suppressions")[1]["suppressions"]
+    assert [entry["email"] for entry in listed] == ["gone@example.test"], listed
+    assert server.request("GET", "/v1/suppressions", key="other")[1] == {"suppressions": []}
+    assert server.request("DELETE", "/v1/suppressions/gone@example.test", key="other")[0] == 404
+    assert server.request("DELETE", "/v1/suppressions/gone%40example.test") == (204, b"")
+    server.wait_for(server.send("gone@example.test")["id"], "relayed")
+    assert "gone@" not in server.command("suppressions")
+
+    # Return addresses still work after a restart, and only the real ones.
+    server.kill()
+    server.start()
+    path = next(s for s, to, _ in relay.messages[::-1] if to == "gone@example.test")
+    local, domain = path.split("@")
+    changed = local[:-1] + ("0" if local[-1] != "0" else "1")
+    for wrong in (f"{changed}@{domain}", f"{local[:-4]}@{domain}"):
+        try:
+            server.deliver("", [wrong], report("failed", "5.1.1", "550 5.1.1 No"))
+            raise AssertionError(f"{wrong} was accepted")
+        except smtplib.SMTPRecipientsRefused:
+            pass
+    server.deliver("", [path], report("failed", "5.1.1", "550 5.1.1 No"))
+    assert "gone@example.test" in server.command("suppressions")
+    server.command("unsuppress", "shop", "gone@example.test")
+    server.command("unsuppress", "shop", "gone@example.test", ok=False)
+
+
+@scenario
+def killed_while_receiving(directory):
+    """What was acknowledged is kept, and what was not is refused, so that the sender repeats it."""
+    hook = Receiver(SECRET, lambda *_: 200 if ready.is_set() else 500)
+    ready = threading.Event()
+    server = Server(directory, Relay(), hook, smtp="")
+    server.deliver("a@example.test", ["reply-1@in.shop.test"], b"Subject: one\r\n\r\nHi\r\n")
+    client = Raw(server)
+    client.start()
+    client.say("DATA")
+    client.socket.sendall(b"Subject: two\r\n\r\nHi\r\n")
+    server.kill()
+    try:
+        assert not client.answer()
+    except OSError:
+        pass
+    ready.set()
+    server.start()
+    wait_until(lambda: received(hook), "the event")
+    time.sleep(0.5)
+    assert [data["subject"] for data in received(hook)] == ["one"]
+    # A stop does not wait for clients that are idle, and tells them.
+    client = Raw(server)
+    started = time.monotonic()
+    server.terminate()
+    assert client.answer().startswith("421") and time.monotonic() - started < 5
+
+
+@scenario
+def receives_over_tls(directory):
+    base, hook = pathlib.Path(directory), Receiver(SECRET)
+    certificates(base)
+    server = Server(directory, Relay(), hook,
+                    smtp="  certificate_file: cert.pem\n  private_key_file: key.pem\n")
+    context = ssl.create_default_context(cafile=str(base / "ca.pem"))
+    # Newer versions of Python want more from a certificate than the test one has.
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    with smtplib.SMTP("localhost", server.smtp_port, "mx.example.test", 15) as client:
+        client.starttls(context=context)
+        client.ehlo()
+        assert not client.has_extn("starttls")
+        client.sendmail("a@example.test", ["reply-1@in.shop.test"], b"Subject: x\r\n\r\nHi\r\n")
+    data = wait_until(lambda: received(hook), "the event")[0]
+    assert data["client"]["tls"] is True
+    assert b" with ESMTPS;" in server.request("GET", f"/v1/inbound/{data['id']}/raw")[1]
+
+    # Commands sent before encryption must not count after it.
+    client = Raw(server)
+    client.say("EHLO x.test")
+    client.socket.sendall(b"STARTTLS\r\nMAIL FROM:<evil@example.test>\r\n")
+    assert client.answer().startswith("501") and not client.answer()
+
+
 def run(function):
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="mailerr-e2e-") as directory:
@@ -656,6 +1137,9 @@ def main():
     parser.add_argument("only", nargs="*", help="names of scenarios to run")
     options = parser.parse_args()
     BINARY = str(pathlib.Path(options.binary).resolve())
+    # Some scenarios open many connections, on both sides.
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    resource.setrlimit(resource.RLIMIT_NOFILE, (4096, hard))
     chosen = [s for s in SCENARIOS if not options.only or s.__name__ in options.only]
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
         failures = [(name, problem) for name, problem in pool.map(run, chosen) if problem]

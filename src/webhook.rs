@@ -2,7 +2,7 @@
 
 use crate::{
     store::{Claim, Event, Store, now},
-    wait_for_work,
+    trouble, wait_for_work,
 };
 use anyhow::Result;
 use base64::prelude::*;
@@ -42,9 +42,13 @@ pub async fn work(
     while !*stop.borrow() {
         changes.borrow_and_update();
         let app = endpoint.app.clone();
-        let event = match store.run(move |store| store.claim_event(&app)).await? {
-            Claim::Work(event) => event,
-            Claim::Idle(due) => {
+        let event = match store.run(move |store| store.claim_event(&app)).await {
+            Ok(Claim::Work(event)) => event,
+            Err(err) => {
+                trouble("cannot read the events", &err, &mut stop).await;
+                continue;
+            }
+            Ok(Claim::Idle(due)) => {
                 wait_for_work(&mut changes, &mut stop, due).await;
                 continue;
             }
@@ -64,9 +68,19 @@ pub async fn work(
                 )
             }
         };
-        store
-            .run(move |store| store.finish_event(&event.id, status, delay))
-            .await?;
+        // Keep trying, or it would only be sent again after a restart.
+        let id = Arc::new(event.id);
+        while let Err(err) = {
+            let id = id.clone();
+            store
+                .run(move |store| store.finish_event(&id, status, delay))
+                .await
+        } {
+            trouble("cannot record the result of a webhook", &err, &mut stop).await;
+            if *stop.borrow() {
+                break;
+            }
+        }
     }
     Ok(())
 }

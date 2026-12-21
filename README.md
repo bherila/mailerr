@@ -7,11 +7,12 @@ queue that survives crashes.
 - A `202` answer means that the message is on disk, and will be sent even after a power cut
 - Retries with growing delays, so greylisting and temporary failures sort themselves out
 - Signed webhooks that report what happened to each recipient
+- Optionally receives mail: replies go to the app, with SPF, DKIM and DMARC results, and bounces
+  are matched to the message they are about
 - An API key per application, limited to its own sending domains
 
 **Status:** early. mailerr hands mail to an existing mail server (a relay). Delivering directly to
-recipients, receiving mail, and handling bounces that arrive by email are
-[designed](docs/design.md) but not built yet.
+recipients is [designed](docs/design.md) but not built yet.
 
 It is for transactional mail. It has no templates, contact lists or open tracking.
 
@@ -38,10 +39,10 @@ curl http://127.0.0.1:8025/v1/messages \
 
 | Document | Covers |
 |---|---|
-| [API](docs/api.md) | Sending, status and errors |
+| [API](docs/api.md) | Sending, status, received mail and errors |
 | [Webhooks](docs/webhooks.md) | Events, signatures and retries |
 | [Design](docs/design.md) | The queue, recovery, retries, and what comes next |
-| [Operations](docs/operations.md) | Installation, reverse proxy, backups and commands |
+| [Operations](docs/operations.md) | Installation, receiving mail, reverse proxy, backups and commands |
 | [Development](docs/development.md) | Building, testing, CI and releases |
 
 Every setting is explained in [mailerr.example.yaml](mailerr.example.yaml).

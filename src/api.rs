@@ -2,8 +2,10 @@
 
 use crate::{
     config::Config,
+    inbound,
     message::{self, Invalid, Request, hex},
     store::{Store, Submission},
+    told_to_stop,
 };
 use axum::{
     Json, Router,
@@ -11,13 +13,31 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use http_body_util::BodyExt;
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{sync::Arc, time::Duration};
-use tracing::{error, info};
+use std::{pin::pin, sync::Arc, time::Duration};
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, watch},
+    task::JoinSet,
+    time::timeout,
+};
+use tracing::{error, info, warn};
+
+const MAX_CONNECTIONS: usize = 1000;
+/// For the headers of a request, and between requests.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const BODY_TIMEOUT: Duration = Duration::from_secs(60);
+/// After this a connection is closed, once the request that it is working on has its answer.
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 pub struct Api {
     pub config: Config,
@@ -53,10 +73,68 @@ impl From<Invalid> for Problem {
     }
 }
 
-pub fn router(api: Arc<Api>) -> Router {
+/// Answers requests until told to stop. Clients that do nothing lose their connection, so that a
+/// program that opens many cannot shut the others out.
+pub async fn serve(
+    listener: TcpListener,
+    api: Arc<Api>,
+    mut stop: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let router = router(api);
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut connections = JoinSet::new();
+    loop {
+        let next = async {
+            let slot = slots.clone().acquire_owned().await;
+            (slot, listener.accept().await)
+        };
+        let (slot, stream) = tokio::select! {
+            (slot, accepted) = next => match accepted {
+                Ok((stream, _)) => (slot, stream),
+                Err(err) => {
+                    warn!("cannot accept a connection: {err}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            },
+            () = told_to_stop(&mut stop) => break,
+        };
+        while connections.try_join_next().is_some() {}
+        let service = TowerToHyperService::new(router.clone());
+        let mut stop = stop.clone();
+        connections.spawn(async move {
+            let _slot = slot;
+            let connection = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_TIMEOUT)
+                .serve_connection(TokioIo::new(stream), service);
+            let mut connection = pin!(connection);
+            tokio::select! {
+                // Errors only mean that the client went away.
+                _ = connection.as_mut() => return,
+                () = told_to_stop(&mut stop) => {}
+                () = tokio::time::sleep(CONNECTION_TIMEOUT) => {}
+            }
+            connection.as_mut().graceful_shutdown();
+            let _ = timeout(BODY_TIMEOUT * 2, connection).await;
+        });
+    }
+    while connections.join_next().await.is_some() {}
+    Ok(())
+}
+
+fn router(api: Arc<Api>) -> Router {
     Router::new()
         .route("/v1/messages", post(submit))
         .route("/v1/messages/{id}", get(status))
+        .route("/v1/inbound/{id}", get(received))
+        .route("/v1/inbound/{id}/raw", get(received_raw))
+        .route(
+            "/v1/inbound/{id}/attachments/{index}",
+            get(received_attachment),
+        )
+        .route("/v1/suppressions", get(suppressions))
+        .route("/v1/suppressions/{address}", delete(unsuppress))
         .route("/healthz", get(health))
         .fallback(async || not_found())
         .with_state(api)
@@ -120,6 +198,13 @@ async fn submit(
     let (id, repeated) = match submission {
         Submission::Accepted(id) => (id, false),
         Submission::Repeated(id) => (id, true),
+        Submission::Full => {
+            return Err(Problem(
+                StatusCode::TOO_MANY_REQUESTS,
+                "queue_full",
+                "too much of this app's mail is waiting; try again later".into(),
+            ));
+        }
         Submission::Conflict => {
             return Err(Problem(
                 StatusCode::CONFLICT,
@@ -156,15 +241,90 @@ async fn status(
     message.map(Json).ok_or_else(not_found)
 }
 
+async fn received(
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Problem> {
+    let app = api.authenticate(&headers)?.to_owned();
+    let mail = api.store.run(move |store| store.inbound(&app, &id)).await?;
+    mail.map(Json).ok_or_else(not_found)
+}
+
+async fn received_raw(
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, Problem> {
+    let app = api.authenticate(&headers)?.to_owned();
+    let raw = api
+        .store
+        .run(move |store| store.inbound_raw(&app, &id))
+        .await?;
+    raw.map(download).ok_or_else(not_found)
+}
+
+async fn received_attachment(
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+    Path((id, index)): Path<(String, usize)>,
+) -> Result<Response, Problem> {
+    let app = api.authenticate(&headers)?.to_owned();
+    let content = api
+        .store
+        .run(move |store| {
+            let raw = store.inbound_raw(&app, &id)?;
+            Ok(raw.and_then(|raw| inbound::attachment(&raw, index)))
+        })
+        .await?;
+    content.map(download).ok_or_else(not_found)
+}
+
+/// Content from strangers. Never with the type they claim, so that no browser would run it.
+fn download(content: Vec<u8>) -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, "application/octet-stream"),
+        (header::CONTENT_DISPOSITION, "attachment"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ];
+    (headers, content).into_response()
+}
+
+async fn suppressions(
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Problem> {
+    let app = api.authenticate(&headers)?.to_owned();
+    let list = api
+        .store
+        .run(move |store| store.suppressions(Some(&app)))
+        .await?;
+    Ok(Json(json!({ "suppressions": list })))
+}
+
+async fn unsuppress(
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+    Path(address): Path<String>,
+) -> Result<StatusCode, Problem> {
+    let app = api.authenticate(&headers)?.to_owned();
+    let found = api
+        .store
+        .run(move |store| store.unsuppress(&app, &address))
+        .await?;
+    if found {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(not_found())
+    }
+}
+
 /// For monitoring. Says that something is wrong, but gives no numbers away.
 async fn health(State(api): State<Arc<Api>>) -> Response {
     let minimum = api.config.limits.min_free_disk_mb;
     let check = api
         .store
-        .run(move |store| {
-            let paused = store.status()?["paused"] == true;
-            Ok((paused, store.free_disk_mb()? < minimum))
-        })
+        .run(move |store| Ok((store.paused()?, store.free_disk_mb()? < minimum)))
         .await;
     let (status, text) = match check {
         Ok((false, false)) => (StatusCode::OK, "ok"),
@@ -220,8 +380,18 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, Problem> {
     }
 }
 
-/// Reads a request up to a size.
-async fn read(mut body: Body, limit: usize) -> Result<Vec<u8>, Problem> {
+/// Reads a request up to a size, and not for ever.
+async fn read(body: Body, limit: usize) -> Result<Vec<u8>, Problem> {
+    let late = |_| {
+        let message = "the request took too long".into();
+        Problem(StatusCode::REQUEST_TIMEOUT, "timeout", message)
+    };
+    timeout(BODY_TIMEOUT, read_all(body, limit))
+        .await
+        .map_err(late)?
+}
+
+async fn read_all(mut body: Body, limit: usize) -> Result<Vec<u8>, Problem> {
     let mut content = Vec::new();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|_| {
@@ -243,7 +413,7 @@ async fn read(mut body: Body, limit: usize) -> Result<Vec<u8>, Problem> {
 /// when the connection closes sees a network error instead of the answer, and tries again.
 async fn discard(mut body: Body, limit: usize) {
     let mut left = limit.saturating_mul(4);
-    let _ = tokio::time::timeout(Duration::from_secs(30), async {
+    let _ = timeout(Duration::from_secs(30), async {
         while let Some(Ok(frame)) = body.frame().await {
             left = left.saturating_sub(frame.data_ref().map_or(0, |data| data.len()));
             if left == 0 {

@@ -15,7 +15,7 @@ Requests and responses are JSON. Send the app's key with every request:
 | `subject`, `text`, `html` | At least one of `text` and `html` |
 | `headers` | Extra headers, such as `In-Reply-To`, `List-Unsubscribe` or your own `Message-ID`. Headers with a field of their own cannot be set here |
 | `attachments` | List of `filename`, `content_type`, `content` (base64) and, for an image used in the HTML as `cid:<id>`, `content_id` |
-| `raw` | A complete MIME message in base64, instead of the content fields. Its `From` must match `from`. `Bcc` headers are removed |
+| `raw` | A complete MIME message in base64, instead of the content fields. Its `From` must hold only the address in `from`, and is written again in a standard form. `Bcc`, `Sender` and headers that only servers may set are removed |
 | `metadata` | Text values that come back in the status and in every event. At most 4 KB |
 | `expires_in_seconds` | Give up after this long. Use it for sign-in codes. At most, and by default, `queue.expire_after_hours` |
 
@@ -64,8 +64,39 @@ slightly different content each time. Keys are remembered as long as the message
 | `failed` | The relay refused the message for good. `response` says why |
 | `expired` | Every attempt until the expiry time failed |
 | `cancelled` | An operator cancelled it |
+| `bounced` | A bounce arrived after the relay had accepted the message |
+| `suppressed` | Not attempted, because an earlier message showed that the address does not exist |
 
 `response.code` is null when there was no answer, for example because the relay was unreachable.
+
+## Received mail
+
+A `message.received` [event](webhooks.md) has the parsed message. The rest can be fetched for
+`smtp.keep_days`, 7 by default, or shorter if more than `smtp.max_stored_mb` arrives:
+
+| Request | Returns |
+|---|---|
+| `GET /v1/inbound/{id}` | The same data as the event |
+| `GET /v1/inbound/{id}/raw` | The original message, below the headers that mailerr adds |
+| `GET /v1/inbound/{id}/attachments/{index}` | The content of one attachment |
+
+The headers added are `Return-Path`, `Delivered-To`, `Authentication-Results` and `Received`.
+The first three are removed from the message as it came in, whoever they claim to be from, so the one
+`Authentication-Results` header is mailerr's. Line breaks in the body are made uniform. Apart from
+that the message is unchanged.
+
+Content is always sent as `application/octet-stream`. Names, types and content come from strangers:
+do not show them to a browser, or use them as file names, without checks.
+
+## Suppressed addresses
+
+Mail to an address that does not exist harms the sender's reputation. After a refusal or bounce that
+says so, the app's further mail to that address ends as `suppressed`.
+
+| Request | Does |
+|---|---|
+| `GET /v1/suppressions` | Lists the app's suppressed addresses, newest first, at most 10,000 |
+| `DELETE /v1/suppressions/{address}` | Allows mail to the address again. Returns `204` |
 
 ## Errors
 
@@ -77,8 +108,10 @@ slightly different content each time. Keys are remembered as long as the message
 |---|---|---|
 | 400, 413, 422 | The request is wrong. The message says how | No |
 | 401, 403 | The key is wrong, or may not send from this domain | No |
-| 404 | No such message for this app | No |
+| 404 | No such message or address for this app | No |
 | 409 | The idempotency key was used for a different sender or recipients | No |
+| 408 | The request took more than a minute to arrive | Yes, with the same key |
+| 429 | Too much of this app's mail is waiting (`limits.max_queued_per_app`, `max_queued_mb_per_app`) | Yes, later, with the same key |
 | 503 | The server is low on disk space, or its queue is not available | Yes, with the same key |
 
 ## Health

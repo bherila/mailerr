@@ -26,6 +26,9 @@ relays:
 domains:
   example.test:
     relay: main
+    # Optional, with smtp below. Bounces then come back to this server. Its MX record must point
+    # here, and the relay must accept return addresses in this domain.
+    bounce_domain: bounces.example.test
 
 apps:
   shop:
@@ -39,11 +42,37 @@ apps:
       # From `mailerr generate-webhook-secret`.
       secret_file: /etc/mailerr/secrets/shop-webhook
 
+# Optional. Receives replies and bounces from other mail servers.
+smtp:
+  listen: 0.0.0.0:25
+  # Offers TLS to senders. Restart after renewing.
+  certificate_file: /etc/mailerr/fullchain.pem
+  private_key_file: /etc/mailerr/privkey.pem
+  # The first match counts, and mail to any other address is refused. One * is allowed before
+  # the @. The MX records of these domains must point here.
+  routes:
+    - address: reply-*@in.example.test
+      app: shop
+  max_message_bytes: 26214400
+  max_connections: 50
+  max_connections_per_address: 10
+  max_messages_per_minute_per_address: 60
+  # How long the app can fetch received mail.
+  keep_days: 7
+  # Above this, the oldest received mail that the app knows about is deleted early, and new mail is
+  # refused until there is room.
+  max_stored_mb: 2048
+  # For checking senders. The system's DNS servers are the default.
+  # dns_server: 127.0.0.1:53
+
 # Everything below is optional. These are the defaults.
 limits:
   max_message_bytes: 10485760
   max_recipients: 50
   min_free_disk_mb: 1024
+  # Recipients and content that one app can have waiting. More is refused for now.
+  max_queued_per_app: 10000
+  max_queued_mb_per_app: 1024
 
 queue:
   # Each later delay doubles, up to four hours.
