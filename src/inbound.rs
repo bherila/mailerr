@@ -4,7 +4,7 @@
 
 use crate::{
     config::is_domain,
-    message::{hex, normalize_line_breaks},
+    message::{self, hex, normalize_line_breaks},
     store::{Bounce, BounceKind, Reply, now},
 };
 use anyhow::{Result, anyhow};
@@ -281,7 +281,8 @@ fn author(raw: &[u8]) -> Option<String> {
     let mut entries = list.mailboxes();
     let address = entries.next()?.address()?;
     let only = entries.next().is_none() && headers.all("From").count() == 1;
-    (only && address.contains('@') && address.len() <= 320).then(|| address.to_owned())
+    // Some broken entries are read as one address that other programs would read as two.
+    (only && message::address(address).is_ok()).then(|| address.to_owned())
 }
 
 fn printable(text: &str) -> String {
@@ -809,6 +810,8 @@ mod tests {
             "From: a@x.test\r\nFrom: ceo@bank.test",
             "From: x: a@x.test;",
             "From: ceo",
+            "From: ceo@bank.test a@x.test",
+            "From: <ceo@bank.test> <a@x.test>",
             "Subject: x",
         ] {
             assert_eq!(author(header), None, "{header}");

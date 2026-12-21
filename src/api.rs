@@ -36,7 +36,7 @@ const MAX_CONNECTIONS: usize = 1000;
 /// For the headers of a request, and between requests.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_TIMEOUT: Duration = Duration::from_secs(60);
-/// No connection lasts longer, whatever it is used for.
+/// After this a connection is closed, once the request that it is working on has its answer.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 pub struct Api {
@@ -103,22 +103,20 @@ pub async fn serve(
         let service = TowerToHyperService::new(router.clone());
         let mut stop = stop.clone();
         connections.spawn(async move {
+            let _slot = slot;
             let connection = http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(HEADER_TIMEOUT)
                 .serve_connection(TokioIo::new(stream), service);
             let mut connection = pin!(connection);
-            let serve = async {
-                tokio::select! {
-                    // Errors only mean that the client went away.
-                    _ = connection.as_mut() => return,
-                    () = told_to_stop(&mut stop) => {}
-                }
-                connection.as_mut().graceful_shutdown();
-                let _ = connection.await;
-            };
-            let _ = timeout(CONNECTION_TIMEOUT, serve).await;
-            drop(slot);
+            tokio::select! {
+                // Errors only mean that the client went away.
+                _ = connection.as_mut() => return,
+                () = told_to_stop(&mut stop) => {}
+                () = tokio::time::sleep(CONNECTION_TIMEOUT) => {}
+            }
+            connection.as_mut().graceful_shutdown();
+            let _ = timeout(BODY_TIMEOUT * 2, connection).await;
         });
     }
     while connections.join_next().await.is_some() {}

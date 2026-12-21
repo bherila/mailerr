@@ -1035,7 +1035,10 @@ impl Store {
 
     pub fn set_paused(&self, paused: bool) -> Result<()> {
         self.transaction(|tx| {
-            set_paused(tx, paused.then_some("yes"))?;
+            // A restored queue stays marked as one until it is resumed.
+            if !paused || pause_reason(tx)?.is_none() {
+                set_paused(tx, paused.then_some("yes"))?;
+            }
             Ok(())
         })
     }
@@ -1946,6 +1949,7 @@ mod tests {
         restore(&other.0, &backup).unwrap();
         let store = other.open();
         assert_eq!(store.expire().unwrap(), 0);
+        store.set_paused(true).unwrap();
         assert!(events(&store).is_empty());
         store.set_paused(false).unwrap();
         assert_eq!(store.expire().unwrap(), 1);

@@ -63,6 +63,9 @@ location / {
 }
 ```
 
+mailerr closes connections that are idle for ten seconds. If your proxy keeps connections to it open,
+set a shorter time there, for example `keepalive_timeout 8s` in an nginx `upstream` block.
+
 ## Changing the configuration
 
 ```sh

@@ -451,7 +451,7 @@ fn body_text(field: &str, text: String) -> Result<String, Invalid> {
 }
 
 /// Checks an email address and returns it with its domain in lower case.
-fn address(email: &str) -> Result<String, Invalid> {
+pub fn address(email: &str) -> Result<String, Invalid> {
     let invalid = || {
         Invalid(format!(
             "'{}' is not a valid email address",
