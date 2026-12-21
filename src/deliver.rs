@@ -1,7 +1,9 @@
 //! Hands queued mail to the relays.
 
 use crate::{
+    Stream,
     config::{Relay, RelayTls, read_secret},
+    inbound::one_line,
     store::{Claim, Job, Outcome, Reply, Store},
     wait_for_work,
 };
@@ -9,11 +11,7 @@ use anyhow::Result;
 use mail_send::{Error, SmtpClient, SmtpClientBuilder, smtp::message::Parameters};
 use smtp_proto::Response;
 use std::{sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    sync::watch,
-    time::timeout,
-};
+use tokio::{sync::watch, time::timeout};
 use tracing::{error, info, warn};
 use ulid::Ulid;
 
@@ -24,9 +22,6 @@ const CONTENT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// How long an unused connection stays open.
 const KEEP_OPEN: Duration = Duration::from_secs(10);
 const LONGEST_RETRY: Duration = Duration::from_secs(4 * 60 * 60);
-
-trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 
 type Client = SmtpClient<Box<dyn Stream>>;
 
@@ -251,7 +246,7 @@ fn describe(error: &Error) -> Reply {
         other => Reply {
             code: None,
             enhanced_code: None,
-            text: clean(&other.to_string()),
+            text: one_line(&other.to_string()),
         },
     }
 }
@@ -261,17 +256,8 @@ fn reply(response: &Response<String>) -> Reply {
     Reply {
         code: Some(response.code),
         enhanced_code: (class != 0).then(|| format!("{class}.{subject}.{detail}")),
-        text: clean(&response.message),
+        text: one_line(&response.message),
     }
-}
-
-/// Another server's words, as one short line.
-fn clean(text: &str) -> String {
-    let words: Vec<&str> = text
-        .split(|c: char| c.is_whitespace() || c.is_control())
-        .filter(|word| !word.is_empty())
-        .collect();
-    words.join(" ").chars().take(500).collect()
 }
 
 /// Doubles with each attempt, and varies by a fifth so that retries spread out.
@@ -335,7 +321,10 @@ mod tests {
 
     #[test]
     fn replies_become_one_line() {
-        assert_eq!(clean("5.1.1 No\r\n such\u{7}user \n"), "5.1.1 No such user");
-        assert_eq!(clean(&"é".repeat(600)).chars().count(), 500);
+        assert_eq!(
+            one_line("5.1.1 No\r\n such\u{7}user \n"),
+            "5.1.1 No such user"
+        );
+        assert_eq!(one_line(&"é".repeat(600)).chars().count(), 500);
     }
 }

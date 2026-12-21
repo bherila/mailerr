@@ -33,6 +33,9 @@ jobs:
       - name: End-to-end tests
         run: python3 tests/e2e.py --binary "target/$TARGET/release/mailerr"
 
+      - name: Service under systemd
+        run: tests/service.sh "target/$TARGET/release/mailerr"
+
       - name: Package
         run: |
           name="mailerr-$TARGET"

@@ -2,6 +2,7 @@
 
 use crate::{
     config::Config,
+    inbound,
     message::{self, Invalid, Request, hex},
     store::{Store, Submission},
 };
@@ -11,7 +12,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -57,6 +58,14 @@ pub fn router(api: Arc<Api>) -> Router {
     Router::new()
         .route("/v1/messages", post(submit))
         .route("/v1/messages/{id}", get(status))
+        .route("/v1/inbound/{id}", get(received))
+        .route("/v1/inbound/{id}/raw", get(received_raw))
+        .route(
+            "/v1/inbound/{id}/attachments/{index}",
+            get(received_attachment),
+        )
+        .route("/v1/suppressions", get(suppressions))
+        .route("/v1/suppressions/{address}", delete(unsuppress))
         .route("/healthz", get(health))
         .fallback(async || not_found())
         .with_state(api)
@@ -154,6 +163,84 @@ async fn status(
     let app = api.authenticate(&headers)?.to_owned();
     let message = api.store.run(move |store| store.message(&app, &id)).await?;
     message.map(Json).ok_or_else(not_found)
+}
+
+async fn received(
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Problem> {
+    let app = api.authenticate(&headers)?.to_owned();
+    let mail = api.store.run(move |store| store.inbound(&app, &id)).await?;
+    mail.map(Json).ok_or_else(not_found)
+}
+
+async fn received_raw(
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, Problem> {
+    let app = api.authenticate(&headers)?.to_owned();
+    let raw = api
+        .store
+        .run(move |store| store.inbound_raw(&app, &id))
+        .await?;
+    raw.map(download).ok_or_else(not_found)
+}
+
+async fn received_attachment(
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+    Path((id, index)): Path<(String, usize)>,
+) -> Result<Response, Problem> {
+    let app = api.authenticate(&headers)?.to_owned();
+    let content = api
+        .store
+        .run(move |store| {
+            let raw = store.inbound_raw(&app, &id)?;
+            Ok(raw.and_then(|raw| inbound::attachment(&raw, index)))
+        })
+        .await?;
+    content.map(download).ok_or_else(not_found)
+}
+
+/// Content from strangers. Never with the type they claim, so that no browser would run it.
+fn download(content: Vec<u8>) -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, "application/octet-stream"),
+        (header::CONTENT_DISPOSITION, "attachment"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ];
+    (headers, content).into_response()
+}
+
+async fn suppressions(
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Problem> {
+    let app = api.authenticate(&headers)?.to_owned();
+    let list = api
+        .store
+        .run(move |store| store.suppressions(Some(&app)))
+        .await?;
+    Ok(Json(json!({ "suppressions": list })))
+}
+
+async fn unsuppress(
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+    Path(address): Path<String>,
+) -> Result<StatusCode, Problem> {
+    let app = api.authenticate(&headers)?.to_owned();
+    let found = api
+        .store
+        .run(move |store| store.unsuppress(&app, &address))
+        .await?;
+    if found {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(not_found())
+    }
 }
 
 /// For monitoring. Says that something is wrong, but gives no numbers away.

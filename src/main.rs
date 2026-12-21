@@ -1,7 +1,9 @@
 mod api;
 mod config;
 mod deliver;
+mod inbound;
 mod message;
+mod smtp;
 mod store;
 mod systemd;
 mod webhook;
@@ -13,6 +15,7 @@ use config::Config;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use store::Store;
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::TcpListener,
     signal::unix::{SignalKind, signal},
     sync::watch,
@@ -26,6 +29,10 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 /// Commands change the queue from another process, which this one only notices by looking.
 const POLL: Duration = Duration::from_secs(5);
 const WEBHOOK_WORKERS: usize = 2;
+
+/// A connection, encrypted or not.
+trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 
 /// Small self-hosted mail service with an HTTP API, a durable queue and signed webhooks.
 #[derive(Parser)]
@@ -60,6 +67,10 @@ enum Command {
     Cancel { message: String },
     /// Send a webhook event again, or every event that was given up on
     ReplayEvents { event: Option<String> },
+    /// List addresses that get no more mail because they do not exist
+    Suppressions,
+    /// Allow an app's mail to an address again
+    Unsuppress { app: String, address: String },
     /// Write a copy of the queue to a new file, also while the server runs
     Backup { file: PathBuf },
     /// Put a backup in place of a lost queue. Sending starts paused
@@ -101,6 +112,9 @@ fn main() -> Result<()> {
         Command::Check => {
             routes(&config)?;
             endpoints(&config)?;
+            if let Some(settings) = &config.smtp {
+                smtp::tls(settings)?;
+            }
             ensure!(
                 config.data_dir.is_dir(),
                 "{} is not a directory",
@@ -129,6 +143,15 @@ fn main() -> Result<()> {
             let count = open()?.replay_events(event.as_deref())?;
             println!("Sending {count} events again.");
         }
+        Command::Suppressions => {
+            for entry in open()?.suppressions(None)? {
+                println!("{entry}");
+            }
+        }
+        Command::Unsuppress { app, address } => {
+            ensure!(open()?.unsuppress(&app, &address)?, "it was not suppressed");
+            println!("Mail to it is allowed again.");
+        }
         Command::Backup { file } => open()?.backup(&file)?,
         Command::Restore { file } => {
             store::restore(&config.data_dir, &file)?;
@@ -145,8 +168,24 @@ fn main() -> Result<()> {
 async fn run(config: Config) -> Result<()> {
     let routes = routes(&config)?;
     let endpoints = endpoints(&config)?;
-    let webhook_apps = endpoints.iter().map(|e| e.app.clone()).collect();
-    let store = Arc::new(Store::open(&config.data_dir, webhook_apps)?);
+    let options = store::Options {
+        webhook_apps: endpoints.iter().map(|e| e.app.clone()).collect(),
+        bounce_domains: config
+            .bounce_domains()
+            .map(|(domain, bounces)| (domain.to_owned(), bounces.to_owned()))
+            .collect(),
+    };
+    let store = Arc::new(Store::open(&config.data_dir, options)?);
+    let mail_server = match smtp::Server::new(&config, store.clone())? {
+        None => None,
+        Some(server) => {
+            let address = config.smtp.as_ref().context("smtp settings")?.listen;
+            let listener = TcpListener::bind(address)
+                .await
+                .with_context(|| format!("cannot listen on {address}"))?;
+            Some((Arc::new(server), listener))
+        }
+    };
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("cannot listen on {}", config.listen))?;
@@ -183,7 +222,21 @@ async fn run(config: Config) -> Result<()> {
         }
     }
     let retention = Duration::from_secs(config.queue.retention_days * 24 * 60 * 60);
-    tasks.spawn(housekeeping(store.clone(), retention, stopped.clone()));
+    // Without the smtp section nothing new comes in, but what is there can still be fetched.
+    let keep_days = config
+        .smtp
+        .as_ref()
+        .map_or(config.queue.retention_days, |smtp| smtp.keep_days);
+    let keep_inbound = Duration::from_secs(keep_days * 24 * 60 * 60);
+    tasks.spawn(housekeeping(
+        store.clone(),
+        (retention, keep_inbound),
+        stopped.clone(),
+    ));
+    if let Some((server, listener)) = mail_server {
+        info!(address = %listener.local_addr()?, "receiving mail");
+        tasks.spawn(server.serve(listener, stopped.clone()));
+    }
 
     info!(address = %listener.local_addr()?, "listening");
     let api = api::router(Arc::new(api::Api { config, store }));
@@ -220,7 +273,7 @@ async fn run(config: Config) -> Result<()> {
 
 async fn housekeeping(
     store: Arc<Store>,
-    retention: Duration,
+    (retention, keep_inbound): (Duration, Duration),
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut rounds: u32 = 0;
@@ -231,7 +284,9 @@ async fn housekeeping(
         }
         // Every hour, and at the start.
         if rounds.is_multiple_of(360) {
-            store.run(move |store| store.prune(retention)).await?;
+            store
+                .run(move |store| store.prune(retention, keep_inbound))
+                .await?;
         }
         rounds = rounds.wrapping_add(1);
         // Reached only while the database and the runtime both work.

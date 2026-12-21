@@ -3,12 +3,14 @@
 //! Every state change and the webhook event that reports it are written in the same transaction,
 //! and `synchronous = FULL` puts each commit on disk before it returns.
 
-use crate::message::Draft;
+use crate::message::{Draft, hex};
 use anyhow::{Context, Result, anyhow, ensure};
+use hmac::{Hmac, KeyInit, Mac};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
+use sha2::Sha256;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -18,8 +20,10 @@ use tokio::sync::watch;
 use ulid::Ulid;
 
 const DATABASE: &str = "mailerr.sqlite";
-const SCHEMA_VERSION: i64 = 1;
-const SCHEMA: &str = "
+const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+/// Each entry brings the database from one version to the next.
+const MIGRATIONS: [&str; 2] = [
+    "
 CREATE TABLE messages (
     id TEXT PRIMARY KEY,
     app TEXT NOT NULL,
@@ -67,17 +71,51 @@ CREATE INDEX events_due ON events (app, next_attempt_at) WHERE status = 'pending
 CREATE INDEX events_created ON events (created_at);
 
 CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-";
+",
+    "
+CREATE TABLE inbound (
+    id TEXT PRIMARY KEY,
+    app TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    raw BLOB NOT NULL,
+    size INTEGER NOT NULL,
+    details TEXT NOT NULL,
+    received_at INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX inbound_digest ON inbound (app, digest);
+CREATE INDEX inbound_received ON inbound (received_at, size);
+ALTER TABLE events ADD COLUMN inbound TEXT REFERENCES inbound (id) ON DELETE CASCADE;
+CREATE INDEX events_inbound ON events (inbound) WHERE inbound IS NOT NULL;
+
+CREATE TABLE suppressions (
+    app TEXT NOT NULL,
+    address TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (app, address)
+) STRICT;
+",
+];
 
 pub struct Store {
     connection: Mutex<Connection>,
     dir: PathBuf,
-    /// Apps that receive events. Nothing is recorded for the others.
-    webhook_apps: HashSet<String>,
+    options: Options,
+    /// Signs return addresses, so that nobody can make up a bounce.
+    bounce_key: Vec<u8>,
     /// Signals that there may be new work.
     changes: watch::Sender<()>,
     /// Held for as long as the server runs, so that there is only ever one.
     _lock: Option<File>,
+}
+
+/// What the queue needs to know from the configuration.
+#[derive(Default)]
+pub struct Options {
+    /// Apps that receive events. Nothing is recorded for the others.
+    pub webhook_apps: HashSet<String>,
+    /// Where bounces go, by sending domain.
+    pub bounce_domains: HashMap<String, String>,
 }
 
 pub enum Submission {
@@ -92,6 +130,7 @@ pub enum Submission {
 pub struct Job {
     pub recipient: i64,
     pub message: String,
+    /// The return address: the sender's, or one of ours that identifies the recipient.
     pub sender: String,
     pub address: String,
     pub raw: Vec<u8>,
@@ -128,10 +167,38 @@ pub enum Outcome {
     Retry(Reply, Duration),
 }
 
+/// A message about mail that could not be delivered after the relay had accepted it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bounce {
+    pub kind: BounceKind,
+    pub reply: Reply,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BounceKind {
+    /// Will fail again.
+    Hard,
+    /// The other server gave up on a temporary problem.
+    Soft,
+    /// Certainly a bounce, but not in a format that says why.
+    Unknown,
+}
+
+/// Received mail for one app.
+#[derive(Clone)]
+pub struct Inbound {
+    pub app: String,
+    /// The same for the same mail, to notice when a sender repeats it.
+    pub digest: String,
+    pub raw: Vec<u8>,
+    /// Goes to the app, with the ID added.
+    pub details: Value,
+}
+
 impl Store {
     /// Opens the queue for the server, creating it on the first run, and recovers work that was
     /// under way when the last run ended.
-    pub fn open(dir: &Path, webhook_apps: HashSet<String>) -> Result<Store> {
+    pub fn open(dir: &Path, options: Options) -> Result<Store> {
         let lock = lock(dir)?;
         let mut connection = connect(&dir.join(DATABASE), true)?;
         let check: String = connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
@@ -158,7 +225,7 @@ impl Store {
                 "resuming work interrupted by the last stop"
             );
         }
-        Ok(Store::new(connection, dir, webhook_apps, Some(lock)))
+        Store::new(connection, dir, options, Some(lock))
     }
 
     /// Opens an existing queue for a command, which may run next to the server.
@@ -169,22 +236,30 @@ impl Store {
             version == SCHEMA_VERSION,
             "the queue is from another version of mailerr"
         );
-        Ok(Store::new(connection, dir, HashSet::new(), None))
+        Store::new(connection, dir, Options::default(), None)
     }
 
     fn new(
         connection: Connection,
         dir: &Path,
-        webhook_apps: HashSet<String>,
+        options: Options,
         lock: Option<File>,
-    ) -> Store {
-        Store {
+    ) -> Result<Store> {
+        let bounce_key = connection
+            .query_row(
+                "SELECT value FROM settings WHERE name = 'bounce_key'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .context("cannot read the key for return addresses")?;
+        Ok(Store {
             connection: Mutex::new(connection),
             dir: dir.to_owned(),
-            webhook_apps,
+            options,
+            bounce_key: bounce_key.into_bytes(),
             changes: watch::Sender::new(()),
             _lock: lock,
-        }
+        })
     }
 
     pub fn changes(&self) -> watch::Receiver<()> {
@@ -268,6 +343,18 @@ impl Store {
                      VALUES (?1, ?2, 'queued', ?3, ?3)",
                     params![id, address, now],
                 )?;
+            }
+            // Only once all are queued: ending the last one deletes the content.
+            let suppressed: Vec<i64> = tx
+                .prepare(
+                    "SELECT r.id FROM recipients r
+                     JOIN suppressions s ON s.app = ?1 AND s.address = lower(r.address)
+                     WHERE r.message = ?2",
+                )?
+                .query_map([app, &id], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            for recipient in suppressed {
+                self.end(tx, recipient, "suppressed", None)?;
             }
             Ok(Submission::Accepted(id))
         })?;
@@ -371,6 +458,11 @@ impl Store {
                 [&job.message],
                 |row| row.get(0),
             )?;
+            if let Some(domain) = self.options.bounce_domains.get(domain_of(&job.sender)) {
+                // The same on every attempt: greylisting servers remember the return address.
+                let mac = self.bounce_mac(job.recipient, &job.message);
+                job.sender = format!("b-{:x}-{mac}@{domain}", job.recipient);
+            }
             tx.execute(
                 "UPDATE recipients SET status = 'sending', attempts = ?2, updated_at = ?3 WHERE id = ?1",
                 params![job.recipient, job.attempts, now],
@@ -383,11 +475,23 @@ impl Store {
     pub fn finish_message(&self, recipient: i64, outcome: &Outcome) -> Result<()> {
         self.transaction(|tx| {
             let now = now();
+            let status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM recipients WHERE id = ?1",
+                    [recipient],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            // A bounce can come in before the relay's answer has been noted. It is the later news.
+            if status.as_deref() != Some("sending") {
+                return Ok(());
+            }
             match outcome {
                 Outcome::Relayed(reply) => {
                     self.end(tx, recipient, "relayed", Some(reply))?;
                 }
                 Outcome::Failed(reply) => {
+                    self.suppress(tx, recipient, reply)?;
                     self.end(tx, recipient, "failed", Some(reply))?;
                 }
                 Outcome::Retry(reply, delay) => {
@@ -403,7 +507,7 @@ impl Store {
                         params![recipient, now + millis(*delay), reply.code, reply.enhanced_code, reply.text, now],
                     )?;
                     if first {
-                        self.add_event(tx, recipient, "deferred")?;
+                        self.add_event(tx, recipient, "deferred", None)?;
                     }
                 }
             }
@@ -414,7 +518,7 @@ impl Store {
     }
 
     /// Ends the work on a recipient, and deletes the content once nobody is left to send it to.
-    fn end(
+    fn finish(
         &self,
         tx: &Transaction,
         recipient: i64,
@@ -439,11 +543,223 @@ impl Store {
                      WHERE r.message = messages.id AND r.status IN ('queued', 'sending'))",
             params![recipient, now],
         )?;
-        self.add_event(tx, recipient, status)
+        Ok(())
     }
 
-    fn add_event(&self, tx: &Transaction, recipient: i64, kind: &str) -> Result<()> {
-        let (app, data) = tx.query_row(
+    /// Ends the work on a recipient, and reports it.
+    fn end(
+        &self,
+        tx: &Transaction,
+        recipient: i64,
+        status: &str,
+        reply: Option<&Reply>,
+    ) -> Result<()> {
+        self.finish(tx, recipient, status, reply)?;
+        self.add_event(tx, recipient, status, None)
+    }
+
+    /// Stops further mail to an address that does not exist. Other refusals are about the message
+    /// or the sender, and say nothing about the next message.
+    fn suppress(&self, tx: &Transaction, recipient: i64, reply: &Reply) -> Result<()> {
+        let gone = ["5.1.1", "5.1.2", "5.1.3", "5.1.6", "5.1.10", "5.2.1"];
+        if !reply
+            .enhanced_code
+            .as_deref()
+            .is_some_and(|code| gone.contains(&code))
+        {
+            return Ok(());
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO suppressions (app, address, reason, created_at)
+             SELECT m.app, lower(r.address), ?2, ?3
+             FROM recipients r JOIN messages m ON m.id = r.message WHERE r.id = ?1",
+            params![
+                recipient,
+                format!(
+                    "{} {}",
+                    reply.enhanced_code.as_deref().unwrap_or_default(),
+                    reply.text
+                ),
+                now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn bounce_mac(&self, recipient: i64, message: &str) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.bounce_key)
+            .expect("HMAC takes keys of any length");
+        // The message's ID too: the database may use a recipient's number again.
+        mac.update(format!("{recipient}:{message}").as_bytes());
+        hex(&mac.finalize().into_bytes()[..10])
+    }
+
+    /// The recipient that a return address of ours was made for.
+    pub fn bounce_recipient(&self, local: &str) -> Result<Option<i64>> {
+        let local = local.to_ascii_lowercase();
+        let Some((id, mac)) = local
+            .strip_prefix("b-")
+            .and_then(|rest| rest.split_once('-'))
+        else {
+            return Ok(None);
+        };
+        let Ok(id) = i64::from_str_radix(id, 16) else {
+            return Ok(None);
+        };
+        let message: Option<String> = self.transaction(|tx| {
+            Ok(tx
+                .query_row(
+                    "SELECT message FROM recipients WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })?;
+        Ok(message.and_then(|message| (self.bounce_mac(id, &message) == mac).then_some(id)))
+    }
+
+    /// Records a bounce. Only the first one counts.
+    pub fn bounced(&self, recipient: i64, bounce: &Bounce) -> Result<()> {
+        self.transaction(|tx| {
+            let status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM recipients WHERE id = ?1",
+                    [recipient],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if matches!(status.as_deref(), None | Some("bounced" | "failed")) {
+                return Ok(());
+            }
+            if bounce.kind == BounceKind::Hard {
+                self.suppress(tx, recipient, &bounce.reply)?;
+            }
+            self.finish(tx, recipient, "bounced", Some(&bounce.reply))?;
+            let kind = match bounce.kind {
+                BounceKind::Hard => "hard",
+                BounceKind::Soft => "soft",
+                BounceKind::Unknown => "unknown",
+            };
+            self.add_event(
+                tx,
+                recipient,
+                "bounced",
+                Some(("bounce", json!({ "type": kind }))),
+            )
+        })?;
+        self.changes.send_replace(());
+        Ok(())
+    }
+
+    /// Stores received mail, unless it is there already, and tells the apps.
+    pub fn receive(&self, mails: &[Inbound]) -> Result<()> {
+        self.transaction(|tx| {
+            for mail in mails {
+                let id = new_id("in");
+                let mut details = mail.details.clone();
+                details["id"] = json!(id);
+                let added = tx.execute(
+                    "INSERT OR IGNORE INTO inbound (id, app, digest, raw, size, details, received_at)
+                     VALUES (?1, ?2, ?3, ?4, length(?4), ?5, ?6)",
+                    params![
+                        id,
+                        mail.app,
+                        mail.digest,
+                        mail.raw,
+                        details.to_string(),
+                        now()
+                    ],
+                )?;
+                if added > 0 {
+                    self.queue_event(tx, &mail.app, "received", details, Some(&id))?;
+                }
+            }
+            Ok(())
+        })?;
+        self.changes.send_replace(());
+        Ok(())
+    }
+
+    /// How much space received mail takes.
+    pub fn inbound_mb(&self) -> Result<u64> {
+        self.transaction(|tx| {
+            let bytes: i64 =
+                tx.query_row("SELECT coalesce(sum(size), 0) FROM inbound", [], |row| {
+                    row.get(0)
+                })?;
+            Ok(bytes as u64 / (1024 * 1024))
+        })
+    }
+
+    /// Received mail as JSON.
+    pub fn inbound(&self, app: &str, id: &str) -> Result<Option<Value>> {
+        let details: Option<String> = self.inbound_column(app, id, "details")?;
+        Ok(details
+            .map(|details| serde_json::from_str(&details))
+            .transpose()?)
+    }
+
+    /// Received mail as it arrived, below the headers added here.
+    pub fn inbound_raw(&self, app: &str, id: &str) -> Result<Option<Vec<u8>>> {
+        self.inbound_column(app, id, "raw")
+    }
+
+    fn inbound_column<T: rusqlite::types::FromSql>(
+        &self,
+        app: &str,
+        id: &str,
+        column: &'static str,
+    ) -> Result<Option<T>> {
+        self.transaction(|tx| {
+            Ok(tx
+                .query_row(
+                    &format!("SELECT {column} FROM inbound WHERE app = ?1 AND id = ?2"),
+                    [app, id],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    /// Addresses that get no more mail, newest first, from one app or from all of them.
+    pub fn suppressions(&self, app: Option<&str>) -> Result<Vec<Value>> {
+        self.transaction(|tx| {
+            let rows = tx
+                .prepare(
+                    "SELECT app, address, reason, created_at FROM suppressions
+                     WHERE ?1 IS NULL OR app = ?1 ORDER BY created_at DESC, address LIMIT 10000",
+                )?
+                .query_map([app], |row| {
+                    Ok(json!({
+                        "app": row.get::<_, String>(0)?,
+                        "email": row.get::<_, String>(1)?,
+                        "reason": row.get::<_, String>(2)?,
+                        "created_at": timestamp(row.get(3)?),
+                    }))
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Allows mail to an address again. Returns whether it was suppressed.
+    pub fn unsuppress(&self, app: &str, address: &str) -> Result<bool> {
+        self.transaction(|tx| {
+            Ok(tx.execute(
+                "DELETE FROM suppressions WHERE app = ?1 AND address = ?2",
+                [app, &address.to_ascii_lowercase()],
+            )? > 0)
+        })
+    }
+
+    fn add_event(
+        &self,
+        tx: &Transaction,
+        recipient: i64,
+        kind: &str,
+        extra: Option<(&str, Value)>,
+    ) -> Result<()> {
+        let (app, mut data) = tx.query_row(
             "SELECT m.app, m.id, m.message_id, m.metadata, r.address, r.attempts, r.last_code,
                  r.last_enhanced_code, r.last_text
              FROM recipients r JOIN messages m ON m.id = r.message WHERE r.id = ?1",
@@ -463,7 +779,21 @@ impl Store {
                 ))
             },
         )?;
-        if !self.webhook_apps.contains(&app) {
+        if let Some((name, value)) = extra {
+            data[name] = value;
+        }
+        self.queue_event(tx, &app, kind, data, None)
+    }
+
+    fn queue_event(
+        &self,
+        tx: &Transaction,
+        app: &str,
+        kind: &str,
+        data: Value,
+        inbound: Option<&str>,
+    ) -> Result<()> {
+        if !self.options.webhook_apps.contains(app) {
             return Ok(());
         }
         let id = new_id("evt");
@@ -475,9 +805,9 @@ impl Store {
             "data": data,
         });
         tx.execute(
-            "INSERT INTO events (id, app, body, status, next_attempt_at, created_at)
-             VALUES (?1, ?2, ?3, 'pending', ?4, ?4)",
-            params![id, app, body.to_string(), now],
+            "INSERT INTO events (id, app, body, status, next_attempt_at, created_at, inbound)
+             VALUES (?1, ?2, ?3, 'pending', ?4, ?4, ?5)",
+            params![id, app, body.to_string(), now, inbound],
         )?;
         Ok(())
     }
@@ -550,11 +880,17 @@ impl Store {
     }
 
     /// Deletes history older than this.
-    pub fn prune(&self, retention: Duration) -> Result<()> {
+    pub fn prune(&self, retention: Duration, keep_inbound: Duration) -> Result<()> {
         let limit = now() - millis(retention);
+        let inbound_limit = now() - millis(keep_inbound);
         self.transaction(|tx| {
             tx.execute("DELETE FROM messages WHERE finished_at < ?1", [limit])?;
             tx.execute("DELETE FROM events WHERE created_at < ?1", [limit])?;
+            // Takes the events about it along.
+            tx.execute(
+                "DELETE FROM inbound WHERE received_at < ?1",
+                [inbound_limit],
+            )?;
             Ok(())
         })
     }
@@ -727,14 +1063,20 @@ fn connect(path: &Path, create: bool) -> Result<Connection> {
 fn migrate(connection: &mut Connection) -> Result<()> {
     let tx = connection.transaction()?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    match version {
-        SCHEMA_VERSION => {}
-        0 => {
-            tx.execute_batch(SCHEMA)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        }
-        other => anyhow::bail!("the queue has format {other}, made by a newer version of mailerr"),
+    ensure!(
+        version <= SCHEMA_VERSION,
+        "the queue has format {version}, made by a newer version of mailerr"
+    );
+    for migration in MIGRATIONS.iter().skip(version as usize) {
+        tx.execute_batch(migration)?;
     }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    let mut key = [0; 32];
+    getrandom::fill(&mut key).map_err(|err| anyhow!("no random numbers: {err}"))?;
+    tx.execute(
+        "INSERT OR IGNORE INTO settings VALUES ('bounce_key', ?1)",
+        [hex(&key)],
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -766,6 +1108,10 @@ fn response(
     text.map(|text| json!({ "code": code, "enhanced_code": enhanced_code, "text": text }))
 }
 
+fn domain_of(address: &str) -> &str {
+    address.rsplit_once('@').map_or("", |(_, domain)| domain)
+}
+
 fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", Ulid::generate().to_string().to_lowercase())
 }
@@ -787,7 +1133,7 @@ fn wait(millis: i64) -> Duration {
     Duration::from_millis(millis.try_into().unwrap_or_default())
 }
 
-fn timestamp(millis: i64) -> String {
+pub fn timestamp(millis: i64) -> String {
     mail_parser::DateTime::from_timestamp(millis / 1000).to_rfc3339()
 }
 
@@ -808,7 +1154,14 @@ mod tests {
         }
 
         fn open(&self) -> Store {
-            Store::open(&self.0, HashSet::from(["shop".to_owned()])).unwrap()
+            let options = Options {
+                webhook_apps: HashSet::from(["shop".to_owned()]),
+                bounce_domains: HashMap::from([(
+                    "example.test".to_owned(),
+                    "bounces.example.test".to_owned(),
+                )]),
+            };
+            Store::open(&self.0, options).unwrap()
         }
     }
 
@@ -896,7 +1249,7 @@ mod tests {
     fn only_one_server_at_a_time() {
         let dir = Dir::new();
         let _store = dir.open();
-        assert!(Store::open(&dir.0, HashSet::new()).is_err());
+        assert!(Store::open(&dir.0, Options::default()).is_err());
         assert!(Store::open_existing(&dir.0).is_ok());
     }
 
@@ -1020,7 +1373,7 @@ mod tests {
             b"not a database, but long enough to be read",
         )
         .unwrap();
-        assert!(Store::open(&dir.0, HashSet::new()).is_err());
+        assert!(Store::open(&dir.0, Options::default()).is_err());
     }
 
     #[test]
@@ -1038,7 +1391,7 @@ mod tests {
             .submit("shop", Some("2"), &draft(&["c@example.test"]), DAY)
             .unwrap();
         std::thread::sleep(Duration::from_millis(5));
-        store.prune(Duration::ZERO).unwrap();
+        store.prune(Duration::ZERO, DAY).unwrap();
         assert!(store.message("shop", &job.message).unwrap().is_none());
         assert_eq!(store.queued().unwrap().len(), 1);
     }
@@ -1063,6 +1416,211 @@ mod tests {
         assert!(events(&store).is_empty());
         assert_eq!(store.replay_events(None).unwrap(), 1);
         assert_eq!(events(&store), ["message.relayed"]);
+    }
+
+    fn relayed(store: &Store, to: &str) -> (Job, i64) {
+        store.submit("shop", None, &draft(&[to]), DAY).unwrap();
+        let job = claim(store).unwrap();
+        store
+            .finish_message(job.recipient, &Outcome::Relayed(reply(250)))
+            .unwrap();
+        let recipient = job.recipient;
+        (job, recipient)
+    }
+
+    fn bounce(kind: BounceKind, enhanced_code: &str) -> Bounce {
+        let enhanced_code = Some(enhanced_code.to_owned());
+        Bounce {
+            kind,
+            reply: Reply {
+                enhanced_code,
+                ..reply(550)
+            },
+        }
+    }
+
+    fn local(address: &str) -> &str {
+        address.split_once('@').unwrap().0
+    }
+
+    #[test]
+    fn return_addresses_identify_the_recipient() {
+        let dir = Dir::new();
+        let store = dir.open();
+        let (job, recipient) = relayed(&store, "b@example.test");
+        assert!(
+            job.sender.ends_with("@bounces.example.test"),
+            "{}",
+            job.sender
+        );
+        let token = local(&job.sender).to_owned();
+        assert!(token.len() <= 64);
+        let find = |local: &str| store.bounce_recipient(local).unwrap();
+        assert_eq!(find(&token), Some(recipient));
+        assert_eq!(find(&token.to_uppercase()), Some(recipient));
+        let forged = token.replacen("b-1-", "b-2-", 1);
+        assert_eq!(find(&forged), None);
+        for bad in ["", "b-", "b-1", "b-1-", "b-zz-00", "x-1-00", "b--1-00"] {
+            assert_eq!(find(bad), None, "{bad}");
+        }
+
+        // SQLite gives the next row the same number once the table is empty.
+        std::thread::sleep(Duration::from_millis(5));
+        store.prune(Duration::ZERO, DAY).unwrap();
+        let (_, reused) = relayed(&store, "c@example.test");
+        assert_eq!(reused, recipient);
+        assert_eq!(
+            find(&token),
+            None,
+            "an old address must not hit a new recipient"
+        );
+    }
+
+    #[test]
+    fn return_addresses_stay_the_same_between_attempts() {
+        let dir = Dir::new();
+        let store = dir.open();
+        store
+            .submit("shop", None, &draft(&["b@example.test"]), DAY)
+            .unwrap();
+        let first = claim(&store).unwrap();
+        store
+            .finish_message(first.recipient, &Outcome::Retry(reply(451), Duration::ZERO))
+            .unwrap();
+        drop(store);
+        assert_eq!(claim(&dir.open()).unwrap().sender, first.sender);
+    }
+
+    #[test]
+    fn bounces_count_once_and_suppress() {
+        let dir = Dir::new();
+        let store = dir.open();
+        let (_, recipient) = relayed(&store, "Gone@example.test");
+        for _ in 0..2 {
+            store
+                .bounced(recipient, &bounce(BounceKind::Hard, "5.1.1"))
+                .unwrap();
+        }
+        assert_eq!(events(&store), ["message.relayed", "message.bounced"]);
+
+        store
+            .submit("shop", None, &draft(&["gone@example.test"]), DAY)
+            .unwrap();
+        assert!(claim(&store).is_none());
+        assert_eq!(events(&store), ["message.suppressed"]);
+        store
+            .submit("other", None, &draft(&["gone@example.test"]), DAY)
+            .unwrap();
+        assert!(claim(&store).is_some(), "each app has its own list");
+
+        assert_eq!(store.suppressions(Some("shop")).unwrap().len(), 1);
+        assert!(store.unsuppress("shop", "GONE@example.test").unwrap());
+        assert!(!store.unsuppress("shop", "gone@example.test").unwrap());
+        store
+            .submit("shop", None, &draft(&["gone@example.test"]), DAY)
+            .unwrap();
+        assert!(claim(&store).is_some());
+    }
+
+    #[test]
+    fn suppressed_recipients_do_not_affect_the_others() {
+        let dir = Dir::new();
+        let store = dir.open();
+        let (_, recipient) = relayed(&store, "gone@example.test");
+        store
+            .bounced(recipient, &bounce(BounceKind::Hard, "5.1.1"))
+            .unwrap();
+        for recipients in [
+            ["gone@example.test", "b@example.test"],
+            ["b@example.test", "gone@example.test"],
+        ] {
+            store
+                .submit("shop", None, &draft(&recipients), DAY)
+                .unwrap();
+            let job = claim(&store).unwrap();
+            assert_eq!(job.address, "b@example.test");
+            assert!(!job.raw.is_empty());
+            assert!(claim(&store).is_none());
+        }
+    }
+
+    #[test]
+    fn only_missing_mailboxes_are_suppressed() {
+        let dir = Dir::new();
+        let store = dir.open();
+        for (kind, code) in [
+            (BounceKind::Hard, "5.7.1"),
+            (BounceKind::Hard, "5.0.0"),
+            (BounceKind::Soft, "4.2.2"),
+            (BounceKind::Unknown, "5.1.1"),
+        ] {
+            let (_, recipient) = relayed(&store, "b@example.test");
+            store.bounced(recipient, &bounce(kind, code)).unwrap();
+            assert!(store.suppressions(None).unwrap().is_empty(), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_bounce_can_overtake_the_answer() {
+        let dir = Dir::new();
+        let store = dir.open();
+        store
+            .submit("shop", None, &draft(&["b@example.test"]), DAY)
+            .unwrap();
+        let job = claim(&store).unwrap();
+        store
+            .bounced(job.recipient, &bounce(BounceKind::Hard, "5.7.1"))
+            .unwrap();
+        store
+            .finish_message(job.recipient, &Outcome::Relayed(reply(250)))
+            .unwrap();
+        assert_eq!(events(&store), ["message.bounced"]);
+        assert!(!content_kept(&store));
+    }
+
+    #[test]
+    fn received_mail_is_stored_once() {
+        let dir = Dir::new();
+        let store = dir.open();
+        let mail = Inbound {
+            app: "shop".into(),
+            digest: "1".into(),
+            raw: b"content".to_vec(),
+            details: json!({ "subject": "Hi" }),
+        };
+        store.receive(std::slice::from_ref(&mail)).unwrap();
+        store.receive(&[mail]).unwrap();
+        let Claim::Work(event) = store.claim_event("shop").unwrap() else {
+            panic!()
+        };
+        assert!(matches!(store.claim_event("shop").unwrap(), Claim::Idle(_)));
+        let body: Value = serde_json::from_str(&event.body).unwrap();
+        let id = body["data"]["id"].as_str().unwrap();
+        assert_eq!(store.inbound("shop", id).unwrap().unwrap()["subject"], "Hi");
+        assert_eq!(store.inbound_raw("shop", id).unwrap().unwrap(), b"content");
+        assert!(store.inbound("other", id).unwrap().is_none());
+
+        std::thread::sleep(Duration::from_millis(5));
+        store.prune(DAY, Duration::ZERO).unwrap();
+        assert!(store.inbound("shop", id).unwrap().is_none());
+        assert_eq!(store.replay_events(Some(&event.id)).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_queue_from_the_first_version_is_upgraded() {
+        let dir = Dir::new();
+        let old = Connection::open(dir.0.join(DATABASE)).unwrap();
+        old.execute_batch(MIGRATIONS[0]).unwrap();
+        old.execute_batch(
+            "INSERT INTO messages VALUES ('msg_1', 'shop', NULL, 'f', 'a@example.test',
+                 'example.test', '<1@example.test>', '{}', X'61', 1, 9000000000000, NULL);
+             INSERT INTO recipients (message, address, status, next_attempt_at, updated_at)
+                 VALUES ('msg_1', 'b@example.test', 'queued', 1, 1);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(old);
+        assert_eq!(claim(&dir.open()).unwrap().raw, b"a");
     }
 
     #[test]

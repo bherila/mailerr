@@ -5,10 +5,12 @@ change together.
 
 ## Shape
 
-One process, four kinds of tasks, and one SQLite database between them:
+One process with a few kinds of tasks, and one SQLite database between them:
 
 ```
 app ── HTTP ──> API ──> queue ──> delivery workers ──> relay
+                          │
+other mail servers ──> SMTP listener
                           │
                           └────> webhook workers ──> app
 ```
@@ -66,29 +68,50 @@ the message goes over a new one at once, and that does not count as a failure.
 Waiting for the answer to the content takes up to ten minutes, as RFC 5321 asks. Giving up earlier
 is a common cause of duplicates.
 
-## Next: receiving, and bounces by email
+## Receiving
 
-An SMTP listener on port 25 accepts mail for configured addresses only. Everything else must be
-refused at `RCPT`, so that the server is never an open relay and never sends bounces to forged
-senders. Mail is on disk before it is acknowledged.
+With an `smtp` section, mailerr listens on port 25. Anyone on the internet can connect to it, so:
 
-- **Replies** go to the app that owns the address, as a `message.received` event with the parsed
-  content, the SPF, DKIM and DMARC results, and a link to the original.
-- **Return address.** Each recipient's copy gets a return address of its own, with a signed token,
-  on a bounce domain. A bounce identifies its recipient by that address, never by its text.
-  The token must be the same on every attempt: greylisting servers remember the combination of
-  client address, sender and recipient, and a new sender would start the wait again.
+| Risk | Answer |
+|---|---|
+| Use as an open relay | Received mail only ever goes to an app or is matched to an earlier message. No code path sends it on, there is no login, and every other address must be refused at `RCPT` |
+| Sending bounces to forged senders | mailerr never writes a bounce. It refuses during the session, or accepts |
+| Two messages where other servers see one (SMTP smuggling) | Only `CRLF.CRLF` ends a message |
+| Commands injected before encryption | A session that sends anything along with `STARTTLS` is ended |
+| Filling the disk | `max_stored_mb` limits what is kept, and `min_free_disk_mb` applies too. Senders are told to try again later, and sending goes on |
+| Using up memory or connections | Limits on connections in total and per address, on message and header size, on the memory for all messages being received, and on the time for each step and the whole session |
+| Forged results | mailerr puts its own `Authentication-Results` on top and removes others in its name. The header contains only fixed words and valid domain names |
+| Invented bounces | A return address holds an 80-bit signature that only this server can make |
+
+A message must be on disk before the `250`. If the sender does not see that answer, it sends the
+message again. The same content from the same sender to the same recipients is stored and reported
+once.
+
+SPF, DKIM and DMARC are checked while the sender waits, for at most 20 seconds. A check without an
+answer from DNS is a `temperror`, and never a `pass`.
+
+## Bounces by email
+
+A sending domain with a `bounce_domain` gets bounces back here. Without one, the return address is
+the sender, and bounces go wherever that domain's mail goes.
+
+- **Return address.** Each recipient's copy gets an address of its own:
+  `b-<recipient>-<signature>@<bounce domain>`. A bounce identifies its recipient by that address,
+  never by its text. The address must be the same on every attempt: greylisting servers remember
+  the combination of client address, sender and recipient, and a new sender would start the wait
+  again.
 - **Delivery reports** (RFC 3464) are read for `Action` and `Status`. `failed` with `5.x.x` is a
-  hard bounce, and `failed` with `4.x.x` a soft one. `delayed` changes nothing. A bounce that
-  arrives after `relayed` or `delivered` adds a `message.bounced` event.
-- **Not a bounce:** automatic replies, and anything to a token that is unknown or too old.
-- **Suppression.** A hard bounce that says the mailbox does not exist (`5.1.1` and its relatives)
-  or a complaint stops further mail to that address. Refusals over content or reputation (`5.7.x`)
-  do not: those are about the sender. Suppressed mail is reported at once and not attempted.
-- **Complaints** arrive as ARF reports from the mailbox providers that offer them. Not all do.
+  hard bounce, and `failed` with `4.x.x` a soft one. Reports of a delay change nothing.
+- **Not a bounce:** automatic replies, and mail from people. Both are accepted and ignored.
+- **Suppression.** A refusal or hard bounce that says the mailbox does not exist (`5.1.1` and its
+  relatives) stops the app's further mail to that address. Refusals over content or reputation
+  (`5.7.x`) do not: those are about the sender. Whoever received a message can report it as bounced,
+  but that only affects their own address.
 
-Bounces of mail sent through a relay normally go to that relay. mailerr sees only its immediate
-answer.
+Not every relay keeps the return address. Some use their own and report bounces in their own way,
+and mailerr then sees only their immediate answer.
+
+Not built yet: complaints, which some mailbox providers send as ARF reports.
 
 ## Next: direct delivery
 
