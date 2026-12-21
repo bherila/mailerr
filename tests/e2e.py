@@ -973,11 +973,18 @@ def one_app_cannot_fill_the_queue(directory):
 @scenario
 def storage_is_limited(directory):
     hook = Receiver(SECRET)
-    server = Server(directory, Relay(), hook, smtp="  max_stored_mb: 1\n")
+    relay = Relay()
+    server = Server(directory, relay, hook, smtp="  max_stored_mb: 1\n")
     server.deliver("a@example.test", ["reply-1@in.shop.test"], b"Subject: x\r\n\r\n" + b"a\r\n" * 400_000)
     client = Raw(server)
     client.say("EHLO x.test")
-    assert client.say("MAIL FROM:<a@example.test>").startswith("452"), "full, but only for now"
+    client.say("MAIL FROM:<>")
+    assert client.say("RCPT TO:<reply-1@in.shop.test>").startswith("452"), "full, but only for now"
+    # Bounces are not kept, so they still get in.
+    server.wait_for(server.send("gone@example.test")["id"], "relayed")
+    assert client.say(f"RCPT TO:<{relay.messages[-1][0]}>").startswith("250")
+    # The app knows about the old message, so that one makes room.
+    wait_until(lambda: client.say("RCPT TO:<reply-1@in.shop.test>").startswith("250"), "room", 15)
     # Sending goes on.
     server.wait_for(server.send("a@example.test")["id"], "relayed")
 

@@ -72,7 +72,7 @@ slightly different content each time. Keys are remembered as long as the message
 ## Received mail
 
 A `message.received` [event](webhooks.md) has the parsed message. The rest can be fetched for
-`smtp.keep_days`, 7 by default:
+`smtp.keep_days`, 7 by default, or shorter if more than `smtp.max_stored_mb` arrives:
 
 | Request | Returns |
 |---|---|

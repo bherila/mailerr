@@ -473,10 +473,7 @@ impl<'s> Session<'s> {
                     return "451 4.7.0 Too many messages, try again later".into();
                 }
                 let minimum = self.server.min_free_disk_mb;
-                let stored = self.server.settings.max_stored_mb;
-                let room = move |store: &Store| {
-                    Ok(store.free_disk_mb()? >= minimum && store.inbound_mb() < stored)
-                };
+                let room = move |store: &Store| Ok(store.free_disk_mb()? >= minimum);
                 if !self.server.store.run(room).await.unwrap_or(false) {
                     warn!("refusing mail for now: not enough storage");
                     return "452 4.3.1 Not enough storage, try again later".into();
@@ -491,7 +488,13 @@ impl<'s> Session<'s> {
                 if self.targets.len() >= MAX_RECIPIENTS {
                     return "452 4.5.3 Too many recipients".into();
                 }
+                let full = self.server.store.inbound_mb() >= self.server.settings.max_stored_mb;
                 match self.server.target(&to.address).await {
+                    // Bounces are not kept, so they always have room.
+                    Ok(Some(Target::App(..))) if full => {
+                        warn!("refusing mail for now: max_stored_mb is reached");
+                        "452 4.3.1 Not enough storage, try again later".into()
+                    }
                     Ok(Some(target)) => {
                         if !self.targets.contains(&target) {
                             self.targets.push(target);

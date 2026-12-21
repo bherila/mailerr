@@ -59,7 +59,8 @@ smtp:
   max_messages_per_minute_per_address: 60
   # How long the app can fetch received mail.
   keep_days: 7
-  # Received mail is refused for now while more than this is kept, so that nobody can fill the disk.
+  # Above this, the oldest received mail that the app knows about is deleted early, and new mail is
+  # refused until there is room.
   max_stored_mb: 2048
   # For checking senders. The system's DNS servers are the default.
   # dns_server: 127.0.0.1:53

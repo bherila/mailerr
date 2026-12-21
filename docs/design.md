@@ -80,7 +80,7 @@ With an `smtp` section, mailerr listens on port 25. Anyone on the internet can c
 | Sending bounces to forged senders | mailerr never writes a bounce. It refuses during the session, or accepts |
 | Two messages where other servers see one (SMTP smuggling) | Only `CRLF.CRLF` ends a message |
 | Commands injected before encryption | A session that sends anything along with `STARTTLS` is ended |
-| Filling the disk | `max_stored_mb` limits what is kept, with everything made from it, and `min_free_disk_mb` applies too. Senders are told to try again later, and sending goes on |
+| Filling the disk | `max_stored_mb` limits what is kept, with everything made from it, and `min_free_disk_mb` applies too. Above it, the oldest mail that the app knows about is deleted early, and senders are told to try again. Bounces and sending go on |
 | Using up memory or connections | Limits on connections in total and per address, on messages per minute, on message and header size, on the memory for all messages being received, on how many are taken apart at once, and on time. Sessions that deliver nothing end after two minutes. Someone with many addresses can still keep others from delivering; their servers try again, and sending is not affected |
 | Small messages that grow when parsed | Every list and value in an event is limited |
 | Headers that programs read differently | A header with a lone CR or LF is refused. A message has an author only if it has exactly one, and that is the one that was checked |

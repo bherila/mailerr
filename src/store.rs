@@ -977,6 +977,37 @@ impl Store {
         })
     }
 
+    /// Deletes the oldest received mail once it takes more than a limit, so that a flood cannot stop
+    /// new mail for days. Mail that an app has not been told about stays. Returns how many.
+    pub fn make_room(&self, max_bytes: u64) -> Result<usize> {
+        if self.inbound_bytes.load(Ordering::Relaxed) < max_bytes {
+            return Ok(0);
+        }
+        self.transaction(|tx| {
+            // A bit more than needed, or it would be full again right away.
+            let mut excess = inbound_bytes(tx)?.saturating_sub(max_bytes / 10 * 9) as i64;
+            let mut oldest = tx.prepare(
+                "SELECT id, size FROM inbound i WHERE NOT EXISTS (
+                     SELECT 1 FROM events WHERE inbound = i.id AND status IN ('pending', 'sending')
+                 ) ORDER BY received_at, id",
+            )?;
+            let mut rows = oldest.query([])?;
+            let mut ids: Vec<String> = Vec::new();
+            while excess > 0
+                && let Some(row) = rows.next()?
+            {
+                ids.push(row.get(0)?);
+                excess -= row.get::<_, i64>(1)?;
+            }
+            for id in &ids {
+                tx.execute("DELETE FROM inbound WHERE id = ?1", [id])?;
+            }
+            self.inbound_bytes
+                .store(inbound_bytes(tx)?, Ordering::Relaxed);
+            Ok(ids.len())
+        })
+    }
+
     /// Empties the write-ahead log, which still holds content that has been deleted.
     pub fn clean_log(&self) -> Result<()> {
         let log = self.dir.join(format!("{DATABASE}-wal"));
@@ -1947,6 +1978,44 @@ mod tests {
             .unwrap();
         store.clean_log().unwrap();
         assert!(!on_disk());
+    }
+
+    #[test]
+    fn old_received_mail_makes_room() {
+        let dir = Dir::new();
+        let store = dir.open();
+        let receive = |digest: &str| {
+            let mail = Inbound {
+                app: "shop".into(),
+                digest: digest.into(),
+                raw: vec![b'a'; 100_000],
+                details: json!({ "digest": digest }),
+            };
+            store.receive(&[mail]).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        receive("1");
+        receive("2");
+        assert_eq!(store.make_room(150_000).unwrap(), 0, "not reported yet");
+        for _ in 0..2 {
+            let Claim::Work(event) = store.claim_event("shop").unwrap() else {
+                panic!("no event");
+            };
+            store
+                .finish_event(&event.id, "delivered", Duration::ZERO)
+                .unwrap();
+        }
+        receive("3");
+        assert_eq!(store.make_room(1_000_000).unwrap(), 0, "enough room");
+        assert_eq!(store.make_room(250_000).unwrap(), 1);
+        let kept = store.transaction(|tx| {
+            Ok(
+                tx.query_row("SELECT group_concat(digest) FROM inbound", [], |row| {
+                    row.get::<_, String>(0)
+                })?,
+            )
+        });
+        assert_eq!(kept.unwrap(), "2,3");
     }
 
     #[test]

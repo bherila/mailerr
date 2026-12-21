@@ -235,9 +235,12 @@ async fn run(config: Config) -> Result<()> {
         .as_ref()
         .map_or(config.queue.retention_days, |smtp| smtp.keep_days);
     let keep_inbound = Duration::from_secs(keep_days * 24 * 60 * 60);
+    let max_inbound = config.smtp.as_ref().map_or(u64::MAX, |smtp| {
+        smtp.max_stored_mb.saturating_mul(1024 * 1024)
+    });
     tasks.spawn(housekeeping(
         store.clone(),
-        (retention, keep_inbound),
+        (retention, keep_inbound, max_inbound),
         stopped.clone(),
     ));
     if let Some((server, listener)) = mail_server {
@@ -274,7 +277,7 @@ async fn run(config: Config) -> Result<()> {
 
 async fn housekeeping(
     store: Arc<Store>,
-    (retention, keep_inbound): (Duration, Duration),
+    (retention, keep_inbound, max_inbound): (Duration, Duration, u64),
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut rounds: u32 = 0;
@@ -285,6 +288,10 @@ async fn housekeeping(
             let expired = store.expire()?;
             if prune {
                 store.prune(retention, keep_inbound)?;
+            }
+            let dropped = store.make_room(max_inbound)?;
+            if dropped > 0 {
+                warn!(messages = dropped, "deleted old received mail to make room");
             }
             store.clean_log()?;
             Ok(expired)
