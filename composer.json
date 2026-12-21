@@ -1,0 +1,53 @@
+{
+    "$schema": "https://getcomposer.org/schema.json",
+    "name": "bherila/mailerr-laravel",
+    "description": "Laravel mail transport for mailerr, a small self-hosted mail service.",
+    "type": "library",
+    "keywords": ["laravel", "mail", "mailer", "transport", "self-hosted"],
+    "license": "MIT",
+    "homepage": "https://github.com/bherila/mailerr",
+    "support": {
+        "issues": "https://github.com/bherila/mailerr/issues",
+        "source": "https://github.com/bherila/mailerr"
+    },
+    "require": {
+        "php": "^8.3",
+        "illuminate/mail": "^12.0 || ^13.0",
+        "illuminate/support": "^12.0 || ^13.0",
+        "symfony/http-client": "^7.2 || ^8.0",
+        "symfony/mailer": "^7.2 || ^8.0"
+    },
+    "require-dev": {
+        "larastan/larastan": "^3.0",
+        "laravel/pint": "^1.13",
+        "orchestra/testbench": "^10.0 || ^11.0",
+        "phpunit/phpunit": "^11.5.50 || ^12.0 || ^13.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "Bherila\\MailerrLaravel\\": "laravel/src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Bherila\\MailerrLaravel\\Tests\\": "laravel/tests/"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "Bherila\\MailerrLaravel\\MailerrServiceProvider"
+            ]
+        }
+    },
+    "scripts": {
+        "test": "phpunit --configuration laravel/phpunit.xml",
+        "analyse": "phpstan analyse --configuration laravel/phpstan.neon --memory-limit=512M",
+        "lint": "pint --test laravel"
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}
