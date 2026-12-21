@@ -38,7 +38,7 @@ Ignore types you do not know: more will be added.
 |---|---|
 | `hard` | Will fail again. Further mail is suppressed only if the address does not exist |
 | `soft` | The other server gave up on a temporary problem, such as a full mailbox |
-| `unknown` | Certainly a bounce, but it does not say why in a standard format |
+| `unknown` | Looks like a bounce, but has no standard report, so it may only be a warning |
 
 ## Received mail
 
@@ -73,12 +73,13 @@ Ignore types you do not know: more will be added.
 ```
 
 - **Anyone can write any sender address.** Trust `from` only if `authentication.dmarc` is `pass`.
+  `from` is null if the message has several authors, or none that is clear.
   mailerr reports these results and does not refuse mail over them.
 - **`recipients` is where the mail was really sent.** `to` and `cc` are only what the message says.
 - **Do not answer mail with `automatic: true`,** such as out-of-office replies. Two programs that
   answer each other never stop.
-- `text` and `html` are cut after 256 KB each, which `truncated` shows. At most 200 attachments are
-  listed. The [original](api.md#received-mail) has everything.
+- `text` and `html` are cut after 256 KB each, which `truncated` shows. Lists end after 100 addresses
+  or 200 attachments, and other values after 1000 characters. The [original](api.md#received-mail) has everything.
 - If an address carries a meaning, such as `reply-<order>@`, put a signature or random part in it.
   Others can guess the rest.
 
@@ -100,6 +101,7 @@ retried after 5 seconds, 30 seconds, 2 minutes, 10 minutes, 30 minutes, 1 hour, 
 every 4 hours, for three days. After that an operator can send it again with
 `mailerr replay-events`.
 
+- **Reports about sent mail go first.** Events about received mail wait behind them.
 - **An event can arrive more than once,** always with the same `id`. Remember the IDs you have
   processed.
 - **Events can arrive out of order.** `relayed`, `failed` and `expired` end the

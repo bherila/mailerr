@@ -4,7 +4,7 @@
 
 use crate::{
     config::is_domain,
-    message::hex,
+    message::{hex, normalize_line_breaks},
     store::{Bounce, BounceKind, Reply, now},
 };
 use anyhow::{Result, anyhow};
@@ -24,14 +24,21 @@ use std::{
     time::Duration,
 };
 
-const AUTHENTICATION_TIMEOUT: Duration = Duration::from_secs(20);
+const AUTHENTICATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// For one question. It is asked twice.
-const DNS_TIMEOUT: Duration = Duration::from_secs(3);
+const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longer texts are cut in events. The whole text is in the original.
 const MAX_TEXT: usize = 256 * 1024;
 /// More than any real message has. The original has them all.
 const MAX_ATTACHMENTS: usize = 200;
 const MAX_SIGNATURES: usize = 10;
+/// In each list.
+const MAX_ADDRESSES: usize = 100;
+/// Characters in a name, an address or a subject.
+const MAX_VALUE: usize = 1000;
+/// Only this server adds these to received mail. All others are removed, whoever they claim to be
+/// from: telling a clever forgery from an honest one is not worth the risk.
+const OWN_HEADERS: [&str; 3] = ["return-path", "delivered-to", "authentication-results"];
 
 /// What the SMTP session knows about a message.
 #[derive(Clone)]
@@ -52,6 +59,8 @@ pub struct Authentication {
     pub dmarc: &'static str,
     /// The domain in the From header, which `dmarc` is about.
     pub from_domain: Option<String>,
+    /// The address in the From header, if it is clear which one that is.
+    pub author: Option<String>,
 }
 
 pub struct Checker {
@@ -84,17 +93,25 @@ impl Checker {
 
     /// Checks SPF, DKIM and DMARC. A check that cannot be finished is a `temperror`, never a pass.
     pub async fn check(&self, envelope: &Envelope, raw: &[u8]) -> Authentication {
-        tokio::time::timeout(AUTHENTICATION_TIMEOUT, self.check_all(envelope, raw))
+        let author = author(raw);
+        let check = self.check_all(envelope, raw, author.clone());
+        tokio::time::timeout(AUTHENTICATION_TIMEOUT, check)
             .await
             .unwrap_or(Authentication {
                 spf: "temperror",
                 dkim: Vec::new(),
                 dmarc: "temperror",
                 from_domain: None,
+                author,
             })
     }
 
-    async fn check_all(&self, envelope: &Envelope, raw: &[u8]) -> Authentication {
+    async fn check_all(
+        &self,
+        envelope: &Envelope,
+        raw: &[u8],
+        author: Option<String>,
+    ) -> Authentication {
         let (ip, helo, host) = (envelope.ip, envelope.helo.as_str(), self.hostname.as_str());
         let (parameters, domain) = match envelope.from.rsplit_once('@') {
             Some((_, domain)) => (
@@ -109,6 +126,7 @@ impl Checker {
             dkim: Vec::new(),
             dmarc: "none",
             from_domain: None,
+            author: None,
         };
         let Some(message) = AuthenticatedMessage::parse(raw) else {
             return result;
@@ -124,11 +142,14 @@ impl Checker {
             }
         }
         // With several authors it is unclear whose domain counts, so none does.
-        if let [author] = message.from_addresses() {
+        if let ([checked], Some(author)) = (message.from_addresses(), author)
+            && author.eq_ignore_ascii_case(checked)
+        {
             result.from_domain = author
                 .rsplit_once('@')
                 .map(|(_, domain)| domain.to_ascii_lowercase())
                 .filter(|domain| is_domain(domain));
+            result.author = Some(author);
         }
         if result.from_domain.is_some() {
             let parameters = DmarcParameters::new(&message, &dkim, domain, &spf);
@@ -215,66 +236,60 @@ pub fn stamp(
     );
 
     let mut output = head.into_bytes();
+    let (header, body) = raw.split_at(header(raw).len());
     let mut keep = true;
-    let mut rest = raw;
-    while !rest.is_empty() {
-        let end = rest
-            .iter()
-            .position(|b| *b == b'\n')
-            .map_or(rest.len(), |at| at + 1);
-        let (line, tail) = rest.split_at(end);
-        if line == b"\r\n" || line == b"\n" {
-            break;
-        }
+    for line in header.split_inclusive(|b| *b == b'\n') {
         if !line.starts_with(b" ") && !line.starts_with(b"\t") {
-            keep = !is_ours(rest, line, hostname);
+            let name = line.split(|b| *b == b':').next().unwrap_or_default();
+            let name = String::from_utf8_lossy(name).trim().to_ascii_lowercase();
+            keep = !OWN_HEADERS.contains(&name.as_str());
         }
         if keep {
             output.extend_from_slice(line);
         }
-        rest = tail;
     }
-    output.extend_from_slice(rest);
+    // Some programs take a lone CR or LF for a line break, and others do not.
+    output.extend_from_slice(&normalize_line_breaks(body));
     output
 }
 
-/// Whether a header looks like one that only this server adds. `rest` starts with the header,
-/// because its value can begin on the next line.
-fn is_ours(rest: &[u8], line: &[u8], hostname: &str) -> bool {
-    let Some(colon) = line.iter().position(|b| *b == b':') else {
-        return false;
-    };
-    let name = String::from_utf8_lossy(&line[..colon])
-        .trim()
-        .to_ascii_lowercase();
-    match name.as_str() {
-        "return-path" | "delivered-to" => true,
-        // Comments may come before the name, so look for it anywhere before the first result.
-        "authentication-results" => {
-            let mut end = colon + 1;
-            while end < rest.len() {
-                let next = rest[end..].iter().position(|b| *b == b'\n');
-                end += next.map_or(rest.len() - end, |at| at + 1);
-                if !rest[end..].starts_with(b" ") && !rest[end..].starts_with(b"\t") {
-                    break;
-                }
-            }
-            let value = String::from_utf8_lossy(&rest[colon + 1..end]).to_ascii_lowercase();
-            value
-                .split(';')
-                .next()
-                .unwrap_or_default()
-                .contains(hostname)
-        }
-        _ => false,
+/// The header of a message, without the empty line after it.
+pub fn header(raw: &[u8]) -> &[u8] {
+    if raw.starts_with(b"\r\n") {
+        return &[];
     }
+    let end = raw.windows(4).position(|part| part == b"\r\n\r\n");
+    &raw[..end.map_or(raw.len(), |end| end + 2)]
+}
+
+/// Whether every program finds the same lines in a header. With others, a sender could show the
+/// checks here one author, and the app another one.
+pub fn is_unambiguous(header: &[u8]) -> bool {
+    !header.contains(&0)
+        && header.iter().enumerate().all(|(at, byte)| match byte {
+            b'\r' => header.get(at + 1) == Some(&b'\n'),
+            b'\n' => at > 0 && header[at - 1] == b'\r',
+            _ => true,
+        })
+}
+
+/// The address in the From header, if there is exactly one entry in exactly one header.
+fn author(raw: &[u8]) -> Option<String> {
+    let message = MessageParser::default().parse(header(raw))?;
+    let headers = message.headers();
+    let list = message.from().filter(|list| !list.has_groups())?;
+    let mut entries = list.mailboxes();
+    let address = entries.next()?.address()?;
+    let only = entries.next().is_none() && headers.all("From").count() == 1;
+    (only && address.contains('@') && address.len() <= 320).then(|| address.to_owned())
 }
 
 fn printable(text: &str) -> String {
     text.chars().filter(|c| c.is_ascii_graphic()).collect()
 }
 
-/// What an app gets to know about a message.
+/// What an app gets to know about a message. Everything is limited, because it is stored and sent
+/// as JSON, which can be many times larger than what it was made from.
 pub fn details(
     raw: &[u8],
     envelope: &Envelope,
@@ -282,15 +297,15 @@ pub fn details(
     authentication: &Authentication,
 ) -> Option<Value> {
     let message = MessageParser::default().parse(raw)?;
-    let text = message.body_text(0).unwrap_or_default();
+    let (text, text_cut) = cut(&message.body_text(0).unwrap_or_default());
     // The parser also offers the plain text as HTML. Only pass on HTML that was sent.
     let html = message
         .html_body()
         .next()
         .is_some_and(|part| part.is_content_type("text", "html"))
         .then(|| message.body_html(0))
-        .flatten();
-    let html_cut = html.as_deref().map(cut);
+        .flatten()
+        .map(|html| cut(&html));
     let attachments: Vec<Value> = message
         .attachments()
         .enumerate()
@@ -298,9 +313,9 @@ pub fn details(
         .map(|(index, part)| {
             json!({
                 "index": index,
-                "filename": part.attachment_name(),
-                "content_type": content_type(&part),
-                "content_id": part.content_id(),
+                "filename": part.attachment_name().map(short),
+                "content_type": short(&content_type(&part)),
+                "content_id": part.content_id().map(short),
                 "size": part.decoded_len(),
             })
         })
@@ -308,34 +323,48 @@ pub fn details(
     let list = |list: Option<mail_parser::AddressList>| -> Vec<Value> {
         list.into_iter()
             .flat_map(|list| list.mailboxes())
-            .map(|mailbox| json!({ "email": mailbox.address(), "name": mailbox.name() }))
+            .take(MAX_ADDRESSES)
+            .map(|mailbox| {
+                let (email, name) = (mailbox.address().map(short), mailbox.name().map(short));
+                json!({ "email": email, "name": name })
+            })
             .collect()
     };
     let ids = |ids: Option<mail_parser::TextList>| -> Vec<String> {
         ids.into_iter()
             .flat_map(|ids| ids.iter())
-            .map(|id| format!("<{id}>"))
+            .take(MAX_ADDRESSES)
+            .map(|id| format!("<{}>", short(id)))
             .collect()
     };
+    // The address that was checked, so that nobody sees another one next to a passed check.
+    let from = authentication.author.as_ref().map(|email| {
+        let name = message
+            .from()
+            .and_then(|list| list.first())
+            .and_then(|mailbox| mailbox.name())
+            .map(short);
+        json!({ "email": email, "name": name })
+    });
     Some(json!({
         "recipients": recipients,
         "return_path": envelope.from,
-        "from": list(message.from()).into_iter().next(),
+        "from": from,
         "reply_to": list(message.reply_to()),
         "to": list(message.to()),
         "cc": list(message.cc()),
-        "subject": message.subject(),
-        "message_id": message.message_id().map(|id| format!("<{id}>")),
+        "subject": message.subject().map(short),
+        "message_id": message.message_id().map(|id| format!("<{}>", short(id))),
         "in_reply_to": ids(message.in_reply_to()),
         "references": ids(message.references()),
         "date": message.date().map(|date| date.to_rfc3339()),
-        "text": cut(&text).0,
-        "html": html_cut.map(|(html, _)| html),
-        "truncated": cut(&text).1 || html_cut.is_some_and(|(_, cut)| cut),
+        "truncated": text_cut || html.as_ref().is_some_and(|(_, cut)| *cut),
+        "text": text,
+        "html": html.map(|(html, _)| html),
         "attachments": attachments,
         "automatic": is_automatic(&message, envelope),
         "authentication": authentication.json(),
-        "client": { "ip": envelope.ip, "helo": envelope.helo, "tls": envelope.tls },
+        "client": { "ip": envelope.ip, "helo": short(&envelope.helo), "tls": envelope.tls },
         "size": raw.len(),
     }))
 }
@@ -356,18 +385,28 @@ fn content_type(part: &MessagePart) -> String {
         .unwrap_or_else(|| "application/octet-stream".into())
 }
 
-fn cut(text: &str) -> (&str, bool) {
-    if text.len() <= MAX_TEXT {
-        return (text, false);
+/// Shortens a long text, and removes control characters, which take six bytes each in JSON.
+fn cut(text: &str) -> (String, bool) {
+    let mut end = text.len().min(MAX_TEXT);
+    while !text.is_char_boundary(end) {
+        end -= 1;
     }
-    let end = (0..=MAX_TEXT)
-        .rev()
-        .find(|at| text.is_char_boundary(*at))
-        .unwrap_or_default();
-    (&text[..end], true)
+    let kept = text[..end]
+        .chars()
+        .filter(|c| !c.is_control() || "\r\n\t".contains(*c))
+        .collect();
+    (kept, end < text.len())
 }
 
-fn header(message: &Message, name: &'static str) -> Option<String> {
+/// For names, addresses and the like.
+fn short(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_VALUE)
+        .collect()
+}
+
+fn value(message: &Message, name: &'static str) -> Option<String> {
     let value = message.headers().get(name)?;
     Some(
         String::from_utf8_lossy(value.raw_value())
@@ -379,11 +418,11 @@ fn header(message: &Message, name: &'static str) -> Option<String> {
 /// Whether a program wrote this, such as an out-of-office reply. Answering those makes loops.
 fn is_automatic(message: &Message, envelope: &Envelope) -> bool {
     envelope.from.is_empty()
-        || header(message, "Auto-Submitted").is_some_and(|value| !value.starts_with("no"))
-        || header(message, "Precedence")
+        || value(message, "Auto-Submitted").is_some_and(|value| !value.starts_with("no"))
+        || value(message, "Precedence")
             .is_some_and(|value| ["bulk", "junk", "list", "auto_reply"].contains(&value.as_str()))
-        || header(message, "X-Autoreply").is_some()
-        || header(message, "X-Autorespond").is_some()
+        || value(message, "X-Autoreply").is_some()
+        || value(message, "X-Autorespond").is_some()
 }
 
 /// Reads a message that came to a return address. None if it does not report a final failure.
@@ -399,11 +438,10 @@ pub fn bounce(raw: &[u8], envelope: &Envelope) -> Option<Bounce> {
     if let Some(report) = report {
         return delivery_status(&report);
     }
-    // Out-of-office replies go to the return address too.
-    let vacation = header(&message, "Auto-Submitted")
-        .is_some_and(|value| value.starts_with("auto-replied"))
-        || header(&message, "X-Autoreply").is_some()
-        || header(&message, "X-Autorespond").is_some();
+    // Out-of-office replies go to the return address too, with different markings.
+    let vacation = value(&message, "Auto-Submitted").is_some_and(|value| !value.starts_with("no"))
+        || value(&message, "X-Autoreply").is_some()
+        || value(&message, "X-Autorespond").is_some();
     let sender = envelope.from.split('@').next().unwrap_or_default();
     let from_server = sender.is_empty() || sender.eq_ignore_ascii_case("mailer-daemon");
     (from_server && !vacation).then(|| Bounce {
@@ -565,6 +603,7 @@ mod tests {
             dkim: vec![("example.test".into(), "pass")],
             dmarc: "pass",
             from_domain: Some("example.test".into()),
+            author: Some("ann@example.test".into()),
         }
     }
 
@@ -656,6 +695,7 @@ mod tests {
             plain("Auto-Submitted: auto-replied (vacation)\r\n", ""),
             None
         );
+        assert_eq!(plain("Auto-Submitted: auto-generated\r\n", ""), None);
         assert_eq!(plain("", "person@example.test"), None);
     }
 
@@ -682,7 +722,12 @@ mod tests {
         assert!(
             !head.contains("dmarc=pass") && !head.contains("victim") && !head.contains("forged")
         );
-        assert!(head.contains("mx.other.test; dmarc=fail"));
+        assert_eq!(
+            head.to_lowercase()
+                .matches("authentication-results")
+                .count(),
+            1
+        );
         assert!(head.contains("Delivered-To: reply-1@in.example.test"));
         assert!(head.contains("Subject: Hi\r\n there"));
         assert!(head.starts_with("Return-Path: <a@example.test>\r\n"));
@@ -733,10 +778,71 @@ mod tests {
     }
 
     #[test]
+    fn details_stay_small() {
+        // Each is short for the sender, and long as JSON.
+        let list = "a,".repeat(50_000);
+        let raw = format!(
+            "From: a@example.test\r\nTo: {list}\r\nCc: {list}\r\nReply-To: {list}\r\n\
+             References: {}\r\nSubject: {}\r\n\r\n{}",
+            "<a@b> ".repeat(10_000),
+            "\u{1}".repeat(100_000),
+            "\u{1}".repeat(1_000_000),
+        );
+        let recipients = ["reply-1@in.example.test".to_owned()];
+        let details = details(
+            raw.as_bytes(),
+            &envelope("a@example.test"),
+            &recipients,
+            &passed(),
+        );
+        let size = details.unwrap().to_string().len();
+        assert!(size < 20_000, "{size}");
+    }
+
+    #[test]
+    fn the_author_is_clear_or_nobody() {
+        let author = |header: &str| author(format!("{header}\r\n\r\nFrom: b@x.test").as_bytes());
+        assert_eq!(author("From: Ann <a@x.test>").as_deref(), Some("a@x.test"));
+        for header in [
+            "From: \"ceo@bank.test\", a@x.test",
+            "From: a@x.test, ceo@bank.test",
+            "From: a@x.test\r\nFrom: ceo@bank.test",
+            "From: x: a@x.test;",
+            "From: ceo",
+            "Subject: x",
+        ] {
+            assert_eq!(author(header), None, "{header}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_headers() {
+        for bad in [
+            "A: b\rFrom: x\r\n",
+            "A: b\nFrom: x\r\n",
+            "A: \0\r\n",
+            "\nA: b\r\n",
+            "A: b\r",
+        ] {
+            assert!(!is_unambiguous(bad.as_bytes()), "{bad:?}");
+        }
+        assert!(is_unambiguous(b"A: b\r\n c\r\nD: e\r\n") && is_unambiguous(b""));
+        assert_eq!(header(b"A: b\r\n\r\nC: d\r\n"), b"A: b\r\n");
+        assert_eq!(header(b"\r\nA: b\r\n\r\n"), b"");
+    }
+
+    #[test]
+    fn stored_mail_has_one_kind_of_line_break() {
+        let raw = b"Subject: x\r\n\r\na\rb\nc\r\n";
+        let stamped = stamp(raw, "mail.example.test", &envelope(""), &[], &passed());
+        assert!(stamped.ends_with(b"Subject: x\r\n\r\na\r\nb\r\nc\r\n"));
+    }
+
+    #[test]
     fn long_texts_are_cut_between_characters() {
         let long = "é".repeat(MAX_TEXT);
         let (text, was_cut) = cut(&long);
         assert!(was_cut && text.len() <= MAX_TEXT && text.chars().all(|c| c == 'é'));
-        assert_eq!(cut("short"), ("short", false));
+        assert_eq!(cut("sh\u{1}ort\n"), ("short\n".into(), false));
     }
 }

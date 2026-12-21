@@ -81,6 +81,8 @@ pub struct Smtp {
     pub max_connections: usize,
     #[serde(default = "default_address_connections")]
     pub max_connections_per_address: usize,
+    #[serde(default = "default_messages_per_minute")]
+    pub max_messages_per_minute_per_address: u32,
     /// How long received mail can be fetched.
     #[serde(default = "default_keep_days")]
     pub keep_days: u64,
@@ -333,7 +335,8 @@ impl Config {
         ensure!(
             smtp.max_message_bytes > 0
                 && smtp.max_connections > 0
-                && smtp.max_connections_per_address > 0,
+                && smtp.max_connections_per_address > 0
+                && smtp.max_messages_per_minute_per_address > 0,
             "smtp: limits must be above zero"
         );
         // An event is retried for three days, and refers to the mail.
@@ -451,6 +454,10 @@ fn default_smtp_connections() -> usize {
 
 fn default_address_connections() -> usize {
     10
+}
+
+fn default_messages_per_minute() -> u32 {
+    60
 }
 
 fn default_stored_mb() -> u64 {

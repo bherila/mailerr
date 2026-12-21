@@ -105,7 +105,7 @@ After a restart or crash nothing needs restoring. After losing the disk:
 1. Stop the server, and move anything left in `/var/lib/mailerr` elsewhere.
 2. Run `mailerr restore <file>`, then start the server. It accepts mail but sends none.
 3. Look through `mailerr queue`. Mail sent after the backup was made is listed as unsent: cancel it.
-4. Run `mailerr resume`.
+4. Run `mailerr resume`. Until then nothing expires, and no webhooks are sent.
 
 ## Monitoring
 

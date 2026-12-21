@@ -8,6 +8,7 @@ use crate::{
     config::{Config, Route, Smtp},
     inbound::{self, Checker, Envelope},
     store::{Inbound, Store},
+    told_to_stop,
 };
 use anyhow::{Context, Result, ensure};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -41,10 +42,16 @@ const MAX_LINE: usize = 1024 * 1024;
 const MAX_RECIPIENTS: usize = 100;
 /// Commands that fail, before the session ends. Limits guessing of addresses.
 const MAX_ERRORS: usize = 10;
+/// In one session. Real servers start a new one long before.
+const MAX_COMMANDS: usize = 1000;
+/// Sessions that deliver nothing for this long have to make room.
+const QUIET_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+/// Messages that are taken apart and stored at the same time. That takes a multiple of their size.
+const MAX_PROCESSING: usize = 4;
 /// More of these mean that the message goes round in circles.
 const MAX_RECEIVED: usize = 50;
 /// Headers go to the app with the event, so they must not be huge.
-const MAX_HEADER: usize = 256 * 1024;
+const MAX_HEADER: usize = 128 * 1024;
 /// Memory for all messages that are being received, in steps of `MEMORY_STEP`.
 const MEMORY_STEPS: usize = 2048;
 const MEMORY_STEP: usize = 64 * 1024;
@@ -54,13 +61,16 @@ pub struct Server {
     settings: Smtp,
     bounce_domains: HashSet<String>,
     tls: Option<TlsAcceptor>,
-    checker: Checker,
+    checker: Arc<Checker>,
     store: Arc<Store>,
     min_free_disk_mb: u64,
     /// Shared by all sessions, so that many large messages cannot use up the memory.
     memory: Semaphore,
+    processing: Semaphore,
     /// Open connections by client address.
     clients: Mutex<HashMap<IpAddr, usize>>,
+    /// Messages by client address, since the start of the current minute.
+    recent: Mutex<(Instant, HashMap<IpAddr, u32>)>,
 }
 
 impl Server {
@@ -75,11 +85,13 @@ impl Server {
                 .map(|(_, bounces)| bounces.to_owned())
                 .collect(),
             tls: tls(&settings)?,
-            checker: Checker::new(&config.hostname, settings.dns_server)?,
+            checker: Arc::new(Checker::new(&config.hostname, settings.dns_server)?),
             store,
             min_free_disk_mb: config.limits.min_free_disk_mb,
             memory: Semaphore::new(MEMORY_STEPS.max(settings.max_message_bytes / MEMORY_STEP + 1)),
+            processing: Semaphore::new(MAX_PROCESSING),
             clients: Mutex::default(),
+            recent: Mutex::new((Instant::now(), HashMap::new())),
             settings,
         }))
     }
@@ -148,8 +160,20 @@ impl Server {
         Ok(route.map(|Route { app, .. }| Target::App(app.clone(), address.to_owned())))
     }
 
-    /// Checks and stores a message. Once this returns Ok, it is on disk.
-    async fn accept(&self, envelope: Envelope, targets: Vec<Target>, raw: Vec<u8>) -> Result<()> {
+    /// Counts a message from an address. Returns whether it may send that many.
+    fn within_rate(&self, client: IpAddr) -> bool {
+        let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
+        if recent.0.elapsed() >= Duration::from_secs(60) {
+            *recent = (Instant::now(), HashMap::new());
+        }
+        let count = recent.1.entry(client).or_default();
+        *count = count.saturating_add(1);
+        *count <= self.settings.max_messages_per_minute_per_address
+    }
+
+    /// Checks and stores a message. Once this returns true, it is on disk. False means that it is
+    /// not a mail message.
+    async fn accept(&self, envelope: Envelope, targets: Vec<Target>, raw: Vec<u8>) -> Result<bool> {
         let mut apps: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut bounced = Vec::new();
         for target in targets {
@@ -158,11 +182,18 @@ impl Server {
                 Target::App(app, address) => apps.entry(app).or_default().push(address),
             }
         }
+        let (raw, envelope) = (Arc::new(raw), Arc::new(envelope));
         let authentication = if apps.is_empty() {
             None
         } else {
-            Some(self.checker.check(&envelope, &raw).await)
+            // Checking signatures of a large message keeps a thread busy, which must not be one
+            // of those that everything else runs on.
+            let (checker, raw, envelope) = (self.checker.clone(), raw.clone(), envelope.clone());
+            let runtime = tokio::runtime::Handle::current();
+            let check = move || runtime.block_on(checker.check(&envelope, &raw));
+            Some(tokio::task::spawn_blocking(check).await?)
         };
+        let _turn = self.processing.acquire().await?;
         let hostname = self.hostname.clone();
         self.store
             .run(move |store| {
@@ -177,12 +208,14 @@ impl Server {
                     }
                 }
                 let Some(authentication) = authentication else {
-                    return Ok(());
+                    return Ok(true);
                 };
                 let mut mails = Vec::new();
                 for (app, recipients) in apps {
-                    let details = inbound::details(&raw, &envelope, &recipients, &authentication)
-                        .context("cannot read the message")?;
+                    let details = inbound::details(&raw, &envelope, &recipients, &authentication);
+                    let Some(details) = details else {
+                        return Ok(false);
+                    };
                     mails.push(Inbound {
                         app,
                         digest: inbound::digest(&envelope, &recipients, &raw),
@@ -196,7 +229,8 @@ impl Server {
                         details,
                     });
                 }
-                store.receive(&mails)
+                store.receive(&mails)?;
+                Ok(true)
             })
             .await
     }
@@ -229,6 +263,17 @@ pub fn tls(settings: &Smtp) -> Result<Option<TlsAcceptor>> {
     Ok(Some(TlsAcceptor::from(Arc::new(config))))
 }
 
+/// The address that limits apply to. One IPv6 customer usually has a whole /64.
+fn client(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(ip) => {
+            let [a, b, c, d, ..] = ip.segments();
+            IpAddr::V6(Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+        }
+        ip => ip,
+    }
+}
+
 /// A client's place among the open connections, given back when dropped.
 struct Slot {
     server: Arc<Server>,
@@ -237,14 +282,7 @@ struct Slot {
 
 impl Slot {
     fn take(server: &Arc<Server>, ip: IpAddr) -> Option<Slot> {
-        // One IPv6 customer usually has a whole /64.
-        let client = match ip {
-            IpAddr::V6(ip) => {
-                let [a, b, c, d, ..] = ip.segments();
-                IpAddr::V6(Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
-            }
-            ip => ip,
-        };
+        let client = client(ip);
         let mut clients = server
             .clients
             .lock()
@@ -300,6 +338,9 @@ struct Session<'s> {
     sender: Option<String>,
     targets: Vec<Target>,
     errors: usize,
+    commands: usize,
+    /// When the session last delivered a message, or started.
+    useful: Instant,
 }
 
 impl<'s> Session<'s> {
@@ -313,6 +354,8 @@ impl<'s> Session<'s> {
             sender: None,
             targets: Vec::new(),
             errors: 0,
+            commands: 0,
+            useful: Instant::now(),
         }
     }
 
@@ -323,9 +366,10 @@ impl<'s> Session<'s> {
         let mut line = Vec::new();
         loop {
             line.clear();
+            let deadline = (Instant::now() + COMMAND_TIMEOUT).min(self.useful + QUIET_TIMEOUT);
             let read = tokio::select! {
-                read = timeout(COMMAND_TIMEOUT, read_line(&mut self.stream, &mut line, MAX_COMMAND)) => read,
-                () = async { let _ = stop.wait_for(|stop| *stop).await; } => {
+                read = timeout_at(deadline, read_line(&mut self.stream, &mut line, MAX_COMMAND)) => read,
+                () = told_to_stop(&mut stop) => {
                     return self.reply("421 4.3.2 Shutting down, try again later").await;
                 }
             };
@@ -337,6 +381,10 @@ impl<'s> Session<'s> {
                     Line::Complete => Request::parse(&mut line.iter()).ok(),
                 },
             };
+            self.commands += 1;
+            if self.commands > MAX_COMMANDS {
+                return self.reply("421 4.7.0 Too many commands").await;
+            }
             let answer = match command {
                 Some(Request::Quit) => return self.reply("221 2.0.0 Bye").await,
                 Some(Request::StartTls) if self.server.tls.is_some() && !self.tls => {
@@ -421,6 +469,9 @@ impl<'s> Session<'s> {
                 if from.size > self.server.settings.max_message_bytes {
                     return "552 5.3.4 Message too large".into();
                 }
+                if !self.server.within_rate(client(self.ip)) {
+                    return "451 4.7.0 Too many messages, try again later".into();
+                }
                 let minimum = self.server.min_free_disk_mb;
                 let stored = self.server.settings.max_stored_mb;
                 let room = move |store: &Store| {
@@ -479,8 +530,12 @@ impl<'s> Session<'s> {
                 return Ok("452 4.3.2 Too busy, try again later".into());
             }
         };
-        if header_size(&raw) > MAX_HEADER {
+        let header = inbound::header(&raw);
+        if header.len() > MAX_HEADER {
             return Ok("552 5.3.4 Header too large".into());
+        }
+        if !inbound::is_unambiguous(header) {
+            return Ok("554 5.6.0 Header lines must end with CRLF".into());
         }
         if received_count(&raw) > MAX_RECEIVED {
             return Ok("554 5.4.6 Too many hops".into());
@@ -493,7 +548,9 @@ impl<'s> Session<'s> {
         };
         let (size, recipients) = (raw.len(), targets.len());
         Ok(match self.server.accept(envelope, targets, raw).await {
-            Ok(()) => {
+            Ok(false) => "554 5.6.0 This is not a mail message".into(),
+            Ok(true) => {
+                self.useful = Instant::now();
                 info!(ip = %self.ip, size, recipients, tls = self.tls, "received");
                 "250 2.0.0 OK".into()
             }
@@ -601,13 +658,6 @@ async fn read_data<'m, S: AsyncBufReadExt + Unpin>(
     }
 }
 
-fn header_size(raw: &[u8]) -> usize {
-    raw.split_inclusive(|b| *b == b'\n')
-        .take_while(|line| *line != b"\r\n" && *line != b"\n")
-        .map(<[u8]>::len)
-        .sum()
-}
-
 fn received_count(raw: &[u8]) -> usize {
     raw.split(|b| *b == b'\n')
         .take_while(|line| !line.is_empty() && *line != b"\r")
@@ -684,12 +734,6 @@ mod tests {
         assert!(matches!(second, Data::NoMemory));
         drop(first);
         assert_eq!(memory.available_permits(), 2);
-    }
-
-    #[test]
-    fn header_sizes() {
-        assert_eq!(header_size(b"A: b\r\n\r\nC: d\r\n"), 6);
-        assert_eq!(header_size(b"no body"), 7);
     }
 
     #[test]

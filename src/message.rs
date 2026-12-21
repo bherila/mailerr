@@ -424,7 +424,7 @@ fn author(header: &[u8], sender: &str) -> Result<Vec<u8>, Invalid> {
 
 /// Makes every line end in CRLF. A lone CR or LF could be read as the end of the message by one
 /// server and not by the next, which lets a message smuggle in another one.
-fn normalize_line_breaks(raw: &[u8]) -> Vec<u8> {
+pub fn normalize_line_breaks(raw: &[u8]) -> Vec<u8> {
     let mut output = Vec::with_capacity(raw.len() + raw.len() / 40);
     let mut bytes = raw.iter().copied().peekable();
     while let Some(byte) = bytes.next() {

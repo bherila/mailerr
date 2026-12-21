@@ -17,9 +17,11 @@ import os
 import pathlib
 import random
 import re
+import resource
 import signal
 import smtplib
 import socket
+import sqlite3
 import ssl
 import struct
 import subprocess
@@ -57,7 +59,7 @@ class Relay:
     def __init__(self, script=None, tls=None, context=None, idle=None, port=0):
         self.script = script or (lambda stage, address, attempt: None)
         self.tls, self.context, self.idle = tls, context, idle
-        self.messages, self.stalled, self.connections = [], [], 0
+        self.messages, self.stalled, self.connections, self.open = [], [], 0, 0
         self.logins = []
         self.attempts = collections.Counter()
         self.lock = threading.Lock()
@@ -83,6 +85,8 @@ class Relay:
         self.socket.close()
 
     def serve(self, client):
+        with self.lock:
+            self.open += 1
         try:
             if self.tls == "implicit":
                 client = self.context.wrap_socket(client, server_side=True)
@@ -91,6 +95,8 @@ class Relay:
             pass
         finally:
             client.close()
+            with self.lock:
+                self.open -= 1
 
     def step(self, client, stage, address, attempt, default):
         """Answers one command. Returns whether it was accepted."""
@@ -513,6 +519,15 @@ def closed_idle_connections_cost_nothing(directory):
 
 
 @scenario
+def unused_connections_are_closed(directory):
+    relay = Relay()
+    server = Server(directory, relay)
+    server.wait_for(server.send("a@example.test")["id"], "relayed")
+    assert relay.open == 1, "kept for the next message"
+    wait_until(lambda: relay.open == 0, "the connection to close", 13)
+
+
+@scenario
 def mail_expires(directory):
     relay, hook = Relay(lambda stage, *_: "451 later" if stage == "rcpt" else None), Receiver(SECRET)
     server = Server(directory, relay, hook)
@@ -614,6 +629,7 @@ def operator_commands(directory):
     assert server.request("GET", "/healthz")[1] == {"status": "paused"}
     backup = str(server.dir / "backup")
     server.command("backup", backup)
+    assert os.stat(backup).st_mode & 0o777 == 0o600, "it holds mail"
     assert "drop@example.test" in server.command("queue")
     server.command("cancel", dropped["id"])
     server.command("resume")
@@ -849,9 +865,20 @@ def strangers_cannot_misuse_it(directory):
     assert client.say("NOOP").startswith("250 2.0.0"), "nothing else was read as a command"
     wait_until(lambda: received(hook), "the message")
 
+    for content, answer in (
+        # Some programs would see a second author here.
+        (b"X-A: b\rFrom: ceo@example.test\r\nFrom: a@example.test\r\n\r\nHi", "554"),
+        (b"X-A: b\nFrom: ceo@example.test\r\n\r\nHi", "554"),
+        (b"no header at all", "554"),
+    ):
+        client.start()
+        client.say("DATA")
+        client.socket.sendall(content + b"\r\n.\r\n")
+        assert client.answer().startswith(answer), content
+
     # Size, by announcement, by content, by one long line and by headers.
     assert client.say("MAIL FROM:<a@example.test> SIZE=700000").startswith("552")
-    for content in (b"a" * 78 + b"\r\n") * 9000, b"a" * 700_000, b"X: " + b"a" * 300_000 + b"\r\n\r\nHi":
+    for content in (b"a" * 78 + b"\r\n") * 9000, b"a" * 700_000, b"X: " + b"a" * 150_000 + b"\r\n\r\nHi":
         client.start()
         client.say("DATA")
         client.socket.sendall(content + b"\r\n.\r\n")
@@ -869,6 +896,78 @@ def strangers_cannot_misuse_it(directory):
     others.append(wait_until(lambda: (c := Raw(server)).greeting.startswith("220") and c, "room"))
     time.sleep(0.5)
     assert len(received(hook)) == 1, received(hook)
+
+
+@scenario
+def floods_stay_small(directory):
+    """Small messages that become large when they are taken apart."""
+    hook = Receiver(SECRET)
+    server = Server(directory, Relay(), hook, smtp="  max_messages_per_minute_per_address: 40\n")
+    content = b"From: a@example.test\r\nSubject: %d\r\nTo: " + b"a," * 60_000 + b"\r\n\r\nHi\r\n"
+    memory = []
+
+    def attack(number):
+        client = Raw(server)
+        for part in range(4):
+            assert client.start().startswith("250")
+            client.say("DATA")
+            client.socket.sendall(content % (number * 10 + part) + b".\r\n")
+            assert client.answer().startswith("250")
+            used = subprocess.run(["ps", "-o", "rss=", "-p", str(server.process.pid)],
+                                  capture_output=True, text=True, check=True).stdout
+            memory.append(int(used) // 1024)
+        client.say("QUIT")
+
+    with concurrent.futures.ThreadPoolExecutor(10) as pool:
+        list(pool.map(attack, range(10)))
+    disk = sum(file.stat().st_size for file in (server.dir / "data").iterdir()) // 1024**2
+    print(f"    {max(memory)} MB of memory, {disk} MB on disk for {40 * len(content) // 1024**2} MB of mail")
+    assert max(memory) < 300 and disk < 20
+    client = Raw(server)
+    client.say("EHLO x.test")
+    assert client.say("MAIL FROM:<a@example.test>").startswith("451"), "that was enough for a minute"
+    # Sending is not affected.
+    server.wait_for(server.send("a@example.test")["id"], "relayed")
+
+
+@scenario
+def idle_api_clients_make_room(directory):
+    server = Server(directory, Relay())
+    clients = [socket.create_connection(("127.0.0.1", server.port), 5) for _ in range(1100)]
+    for client in clients[:1000]:
+        client.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: x\r\n")
+    server.wait_for(server.send("a@example.test")["id"], "relayed")
+    for client in clients:
+        client.close()
+
+
+@scenario
+def a_locked_database_causes_no_duplicates(directory):
+    """A delivery whose result cannot be recorded for now is not sent again, or cut off."""
+    relay = Relay(lambda stage, *_: time.sleep(2) if stage == "content" else None)
+    server = Server(directory, relay)
+    sent = server.send("a@example.test")
+    wait_until(lambda: relay.attempts, "sending to start")
+    other = sqlite3.connect(server.dir / "data" / "mailerr.sqlite", isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    # Longer than anything waits for the lock.
+    time.sleep(13)
+    other.execute("ROLLBACK")
+    assert server.wait_for(sent["id"], "relayed")["attempts"] == 1
+    assert server.process.poll() is None and "locked" in server.logs()
+    assert len(relay.messages) == 1
+
+
+@scenario
+def one_app_cannot_fill_the_queue(directory):
+    server = Server(directory, Relay(), extra="limits:\n  max_queued_per_app: 2\n")
+    server.command("pause")
+    server.send("a@example.test", "b@example.test")
+    body = {"from": "a@shop.test", "to": ["c@example.test"], "text": "t"}
+    status, result = server.request("POST", "/v1/messages", body)
+    assert status == 429 and result["error"]["code"] == "queue_full", result
+    body["from"] = "a@other.test"
+    assert server.request("POST", "/v1/messages", body, key="other")[0] == 202
 
 
 @scenario
@@ -1031,6 +1130,9 @@ def main():
     parser.add_argument("only", nargs="*", help="names of scenarios to run")
     options = parser.parse_args()
     BINARY = str(pathlib.Path(options.binary).resolve())
+    # Some scenarios open many connections, on both sides.
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    resource.setrlimit(resource.RLIMIT_NOFILE, (4096, hard))
     chosen = [s for s in SCENARIOS if not options.only or s.__name__ in options.only]
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
         failures = [(name, problem) for name, problem in pool.map(run, chosen) if problem]

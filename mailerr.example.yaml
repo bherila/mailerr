@@ -56,6 +56,7 @@ smtp:
   max_message_bytes: 26214400
   max_connections: 50
   max_connections_per_address: 10
+  max_messages_per_minute_per_address: 60
   # How long the app can fetch received mail.
   keep_days: 7
   # Received mail is refused for now while more than this is kept, so that nobody can fill the disk.
